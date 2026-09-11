@@ -11,6 +11,8 @@ from shiboken6 import isValid
 
 from . import (
     clip_manager,
+    clip_duplicate,
+    clip_highlight,
     game_exporter,
     motion_trails,
     multigenerator,
@@ -109,6 +111,7 @@ class ClipManagerWidget(QtWidgets.QWidget):
         self._scene_callbacks = []
         self._viewport_focus = viewport_focus.ViewportFocusController(self)
         self._workspace_mode = workspace_mode.WorkspaceModeController()
+        self._clip_highlight = clip_highlight.ClipHighlight()
         self._build_ui()
         self._set_trail_visible(self.create_trail_checkbox.isChecked())
         self._install_callbacks()
@@ -216,7 +219,10 @@ class ClipManagerWidget(QtWidgets.QWidget):
         )
         self.timeline_button = QtWidgets.QPushButton("Manage Timeline…")
         self.timeline_button.clicked.connect(self.manage_timeline)
-        self.delete_button = QtWidgets.QPushButton("Delete Clip")
+        self.duplicate_button = QtWidgets.QPushButton("Duplicate")
+        self.duplicate_button.setToolTip("Duplicate this Clip and its Path keys; generated animation is not copied.")
+        self.duplicate_button.setEnabled(False)
+        self.delete_button = QtWidgets.QPushButton("Delete")
         self.extract_root_button = QtWidgets.QPushButton("Extract Root Motion")
         self.extract_root_button.setToolTip(
             "Create/update this Clip's persistent editable Root Motion Guide. "
@@ -261,7 +267,7 @@ class ClipManagerWidget(QtWidgets.QWidget):
         self.maintenance_button.setMenu(maintenance_menu)
         self.generate_button = QtWidgets.QPushButton("(Re)Generate Clip")
         self.generate_selection_button = QtWidgets.QPushButton(
-            "(Re)Generate Selection"
+            "Gen. Sel."
         )
         self.generate_selection_button.setEnabled(False)
         self.generate_selection_button.setToolTip(
@@ -294,6 +300,7 @@ class ClipManagerWidget(QtWidgets.QWidget):
             "No Sync, Prepare, Generate, preset change, or export is performed."
         )
         self.add_button.clicked.connect(self.add_clip)
+        self.duplicate_button.clicked.connect(self.duplicate_selected)
         self.create_trail_checkbox.toggled.connect(self._set_trail_visible)
         self.delete_button.clicked.connect(self.delete_selected)
         self.extract_root_button.clicked.connect(self.extract_root_motion)
@@ -334,6 +341,7 @@ class ClipManagerWidget(QtWidgets.QWidget):
         authoring_buttons.addWidget(self.add_button)
         authoring_buttons.addWidget(self.duration_label)
         authoring_buttons.addWidget(self.duration_spin)
+        authoring_buttons.addWidget(self.duplicate_button)
         authoring_buttons.addWidget(self.delete_button)
         authoring_buttons.addWidget(self._action_separator())
         authoring_buttons.addWidget(self.generate_button)
@@ -473,6 +481,8 @@ class ClipManagerWidget(QtWidgets.QWidget):
 
     def _install_callbacks(self):
         self._scene_callbacks = [
+            om.MSceneMessage.addCallback(om.MSceneMessage.kBeforeOpen, _clip_before_scene_change, self),
+            om.MSceneMessage.addCallback(om.MSceneMessage.kBeforeNew, _clip_before_scene_change, self),
             om.MDGMessage.addTimeChangeCallback(_clip_time_changed, self),
             om.MSceneMessage.addCallback(
                 om.MSceneMessage.kAfterOpen, _clip_scene_reloaded, self
@@ -611,6 +621,12 @@ class ClipManagerWidget(QtWidgets.QWidget):
             self._refresh_pose_keys_ui()
         finally:
             self._refreshing = False
+        self._update_clip_highlight()
+
+    def _update_clip_highlight(self):
+        record = self.selected_record()
+        self.duplicate_button.setEnabled(record is not None)
+        self._clip_highlight.update(record, animation=not self._workspace_mode.is_root_motion)
 
     def _refresh_guide_markers(self, guide: str, record=None):
         if not guide:
@@ -979,6 +995,20 @@ class ClipManagerWidget(QtWidgets.QWidget):
         except Exception as exc:
             self._show_error("Add Clip", exc)
 
+    def duplicate_selected(self):
+        record = self.selected_record()
+        if record is None:
+            return
+        def created(new_record):
+            self.refresh()
+            self._restore_selection(new_record.record_id)
+            self.focus_selected()
+        try:
+            clip_duplicate.duplicate_clip(self.manager, record.record_id, on_created=created)
+        except Exception as exc:
+            self.refresh()
+            self._show_error("Duplicate Clip", exc)
+
     @QtCore.Slot()
     def delete_selected(self):
         record = self.selected_record()
@@ -1026,6 +1056,7 @@ class ClipManagerWidget(QtWidgets.QWidget):
                 # brief safety window so selecting a Path (not a Character)
                 # cannot temporarily clear the embedded Autodesk model.
                 self._defer_selection_guard_release()
+            self._update_clip_highlight()
             self._last_focused_record_id = record.record_id
             self._viewport_focus.request(focus_delay_ms)
         except Exception as exc:
@@ -1084,6 +1115,7 @@ class ClipManagerWidget(QtWidgets.QWidget):
         if self.selected_record():
             self._last_focused_record_id = ""
             self.focus_selected(focus_delay_ms=0)
+        self._update_clip_highlight()
         self._refresh_root_guide_ui()
 
     def select_authoring_node(self, target: str) -> bool:
@@ -1805,6 +1837,7 @@ class ClipManagerWidget(QtWidgets.QWidget):
         if self._refreshing:
             return
         record_id = self.selected_record_id()
+        self._update_clip_highlight()
         self.extract_root_button.setEnabled(bool(record_id))
         guide_state = (
             root_guide.state(self.manager, record_id)
@@ -1967,6 +2000,7 @@ class ClipManagerWidget(QtWidgets.QWidget):
             dialog.reject()
         if hasattr(self, "_pose_status_timer"):
             self._pose_status_timer.stop()
+        self._clip_highlight.shutdown()
         self._workspace_mode.shutdown()
         self._viewport_focus.shutdown()
         self._release_selection_guard()
@@ -1998,6 +2032,12 @@ def _format_frame(value):
 def _format_fps(value):
     value = float(value)
     return str(int(value)) if value.is_integer() else f"{value:.3f}"
+
+
+def _clip_before_scene_change(*args):
+    widget = args[-1] if args else None
+    if widget is not None and isValid(widget):
+        widget._clip_highlight.clear()
 
 
 def _clip_scene_reloaded(*args):

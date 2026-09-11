@@ -91,6 +91,8 @@ Source/Path 的 key 归属由节点身份和 Clip 时间范围判断，不能追
 
 表格排序状态只属于窗口：`timeline / name_asc / name_desc`。默认 Start 升序；点击 Name 依次为名字升序、降序、时间顺序。同名始终以 Start 升序为次级排序。整行及绑定控件一起移动；按 record 保留选择和状态，排序保护避免触发 Maya selection 或 workspace 写入，刷新保留排序模式。
 
+Stock MotionMaker 与 Extended controls 之间的垂直 splitter 使用 `QSplitter.saveState()` 保存到 `QSettings("MotionMakerExtended", "EditorLayout")` 的 `mainVerticalSplitterState`。构造窗口时在连接拖动信号前恢复，`splitterMoved` 时立即写入；缺失、空白或无法由 Qt 恢复的旧值会退回原有 `[560, 260]` 默认布局。该设置只属于本机 UI，不写场景，也不调用 Maya 命令或进入 Undo。
+
 可能污染 Undo 的原生只读查询使用局部保护；visibility 相同则不重复写入。不可跨 UI 事件循环、用户创作或事务关闭 Undo。关闭工具时同步解绑场景回调和定时器。
 
 ## 卸载清理
@@ -111,3 +113,25 @@ if cmds.workspaceControlState(name, exists=True):
 ## 研究与依赖
 
 `experiments/` 保存需主动运行的一次性场景探针，不在启动时导入。四份精简 CSV 保留 Jump 阶段回归数据，其余可重现输出忽略入库。参见[研究笔记](docs/research/README.md)、[整理审计](docs/PROJECT_AUDIT.md)、[第三方边界](THIRD_PARTY.md)。
+
+## 当前 Clip 的 Time Slider 标记
+
+`clip_highlight.py` 使用 Maya API 2.0 的 `MTimeSliderCustomDrawManager` 在原生 Time Slider 上绘制青色半透明范围及边界。仅 ANIMATION MODE 的当前 Clip 显示 Start–End，playback 仍由原有 focus 逻辑设为 Pre–Post。切换／清空选择、进入 ROOT MOTION MODE、场景切换与关闭时更新或注销本工具的 draw context，不改 Maya 的原有颜色或其他工具的绘图。
+
+这是纯 presentation API，不设置 `playbackOptions(selectionVisible/selectionStartTime/selectionEndTime)`，不创建 bookmark 节点，不注册绘图编辑回调，也不进入 Undo。Generate Selection 继续只读取用户原生显式 inclusive selection。不存在绘图 API 时只提示不可用，不退回伪造 selection 的方案。批处理 Maya 拒绝注册 custom draw，因此 offscreen 测试使用真实 primitive 和模拟绘图 host，实际外观及 Shift 拖动需在 Maya UI 验收。
+
+参考：[Maya 2027 Python 绘图 API](https://help.autodesk.com/cloudhelp/2027/ENU/MAYA-API-REF/py_ref/class_open_maya_u_i_1_1_m_time_slider_custom_draw_manager.html)。本机 shipped MotionMaker 与 Extended 的选区读取均使用 playbackOptions 的 inclusive selection；原生 bookmark 实现则创建场景节点，不适合这里的临时显示需求。
+
+## Duplicate Clip
+
+主表格按钮为 `Add Clip / Duration / Duplicate / Delete`。`clip_duplicate.py` 只复制当前 record 的 Generator、Action、duration，调用与 Add 相同的 Character reserved first-fit 分配器；通常接在后方，有足够空隙时也会复用空隙。新 record 使用独立 UUID 和唯一 `_Copy` 名称，不改变 Duration 默认值。
+
+只读取当前连接 Path transform/shape 上直接相连的时间 animCurve，包含已有动画的 non-keyable 通道；沿用既有通道与复杂连接检查。只复制源 Pre–Post 中的实际 keys；目标范围有任何 Path keys，或共用 Path 的 managed 归属重叠时，明确拒绝，不提供 Force。空源区段不制造 keys。
+
+复制使用原生 copyKey/pasteKey 的 API clipboard，不占用普通动画 clipboard。粘贴按请求区间起点对齐；原生 paste 若把复制端点切线变 fixed，只恢复其原始类型，不处理自动插值、guard keys 或重采样。检查复制 key 数据，失败时回滚并核对快照。
+
+weighted animCurve 会按新区间之外的邻接关系重算首个实际 copied key 的 `inWeight` 与末个实际 copied key 的 `outWeight`。这两个 tangent side 朝向 Duplicate 不拥有的区间外侧，不作为 hard invariant；若只有一个 copied key，则两侧 weight 都在 ownership 外。首 key 的 `outWeight`、末 key 的 `inWeight`、所有 interior weights，以及 key count/time/value、切线类型、fixed angles、locks、breakdown、全曲线 weighted/infinity/UUID、原区间外 keys 仍严格验证。此规则只属于 Duplicate verifier，不放宽 Timeline relocation 或通用曲线比较。
+
+若上述严格检查仍失败，UI 保留具体 animCurve/channel 名称，并用中英文提示检查目标区间之前的 Path key。相邻 key 的非 Step tangent 可能改变 Maya 粘贴边界的 tangent/weight；工具只解释处理建议，不自动修改 key，也不放宽 verifier。
+
+Source joints、Visualization、Guide、canonical、Jump、Prep、exporter mapping、trails 都不复制。成功后刷新并选中新 record；普通选择逻辑对时间／视图／现有 trail 的调整也包含在同一个命名 Undo chunk。Undo/Redo 覆盖新 record 和 Path keys；新的 Clip 等待用户自行 Generate/Extract/Bake。

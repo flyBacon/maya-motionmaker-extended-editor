@@ -43,3 +43,22 @@ Maya standalone 无可用的原生 workspaceControl 指针，因此 offscreen su
 6. 按[卸载清理](ARCHITECTURE.md#卸载清理)移除注册及保存状态，重启不应出现缺失 import 的恢复错误。
 
 这些步骤依赖真实 Maya UI 和用户 workspace 设置；自动化通过不能替代手工验收。
+
+## Clip 高亮与 Duplicate
+
+2026-09-11：Time Slider highlight / Duplicate 初版完整 mayapy 回归 **53/53 通过**（原有 51 项加 2 项）。随后加入 weighted boundary ownership 修复与专项测试，完整回归 **54/54 通过**。本轮新增 splitter 状态测试，并更新 Duplicate 双语建议及 `Gen. Sel.` 标签；完整回归 **55/55 通过**。
+
+新增两个独立回归脚本：
+
+- `clip_highlight_test.py`：真实 MTimeSliderDrawPrimitive 的 Start/End、真实 Maya selection/playback 状态、UI Clip 切换及 ANIMATION/ROOT MOTION 模式切换、Generate Selection 参数、无 Undo 污染、无选择／场景切换／关闭清理。批处理不允许注册原生 custom draw，所以仅绘图 host 使用模拟对象；不宣称自动验证了真实 Time Slider 像素或 Shift 鼠标交互。
+- `clip_duplicate_test.py`：使用带 A/B/C、Guide、canonical 和 exporter 的真实 Maya fixture；覆盖 first-fit、独立 ID／名称、transform/shape 非 keyable 通道、稀疏和 auto／weighted fixed keys、空区段、范围外 keys、生成数据隔离、冲突拒绝、跨 Character 共用 Path、注入失败回滚、服务 Undo/Redo、实际 Duplicate 按钮及一次 UI Undo。
+- `clip_duplicate_boundary_fidelity_test.py`：production-like weighted Path 在 source 两侧有邻接 keys，原生 paste 确实重算 first.inWeight／last.outWeight，旧全字段比较失败而 ownership-aware 比较通过；覆盖 stepped Post、single-key span、区间外 keys、Undo/Redo，并逐项注入内部 weight、value、time、count、tangent/lock/breakdown/curve metadata 损坏，确认仍为 hard failure。
+- `splitter_persistence_test.py`：真实 Qt splitter 与 QSettings，覆盖缺失设置默认布局、拖动后保存、关闭重开恢复、损坏状态回退及 Maya Undo 队列不变；测试会恢复运行前的本机 setting。workspaceControl host 及真实 Maya restart 仍由既有模拟测试和下方手工验收分别覆盖。
+
+最短真实 Maya 验收：
+
+1. ANIMATION MODE 依次选择 A/B，检查青色范围恰为 Start–End，playback 仍为 Pre–Post；窗口缩放后标记仍对齐。
+2. 在标记内外 Shift-select 另一段，执行 Generate Selection，确认采用用户选区；无用户选区时按钮不能因标记而启用。
+3. 切换 ROOT MOTION MODE、清空 Clip、换场景、关闭重开，确认没有残留标记，用户书签／其他高亮不受影响。
+4. 选有 Path keys 的 Clip 点 Duplicate，检查新位置、时长、Path keys，确认未自动 Generate/Extract/Bake；一次 Undo/Redo 恢复／重建 record 和复制 keys。
+5. 拖高 Clips table 区域，关闭重开工具，并在保持工具打开时重启 Maya；检查内部 splitter 比例在 docked 和 floating 状态都能恢复。再用会触发 Path verification failure 的片段确认弹窗同时显示 channel、英文说明和中文说明。

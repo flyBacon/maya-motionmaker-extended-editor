@@ -30,6 +30,10 @@ from . import (
 
 WINDOW_OBJECT_NAME = "MoMaEditorCompletionProject"
 WINDOW_TITLE = "MotionMaker Extended Editor"
+SPLITTER_SETTINGS_ORGANIZATION = "MotionMakerExtended"
+SPLITTER_SETTINGS_APPLICATION = "EditorLayout"
+SPLITTER_STATE_KEY = "mainVerticalSplitterState"
+DEFAULT_SPLITTER_SIZES = (560, 260)
 
 
 def maya_main_window() -> QtWidgets.QWidget | None:
@@ -358,17 +362,48 @@ class MotionMakerExtendedWindow(MayaQWidgetDockableMixin, QtWidgets.QMainWindow)
         self._generate_key_filter = _GenerateSelectedKeyFilter(self)
         self._generate_key_filter.start()
 
-        splitter = QtWidgets.QSplitter(QtCore.Qt.Vertical)
-        splitter.setChildrenCollapsible(False)
-        splitter.addWidget(self.stock_editor)
-        splitter.addWidget(self.extended_controls)
-        splitter.setStretchFactor(0, 1)
-        splitter.setStretchFactor(1, 0)
-        splitter.setSizes([560, 260])
-        self.setCentralWidget(splitter)
+        self.splitter = QtWidgets.QSplitter(QtCore.Qt.Vertical)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.addWidget(self.stock_editor)
+        self.splitter.addWidget(self.extended_controls)
+        self.splitter.setStretchFactor(0, 1)
+        self.splitter.setStretchFactor(1, 0)
+        self.splitter.setSizes(list(DEFAULT_SPLITTER_SIZES))
+        self.setCentralWidget(self.splitter)
+        self._splitter_settings = QtCore.QSettings(
+            SPLITTER_SETTINGS_ORGANIZATION, SPLITTER_SETTINGS_APPLICATION
+        )
+        self._restore_splitter_state()
+        self.splitter.splitterMoved.connect(self._save_splitter_state)
 
         self.resize(1260, 820)
         self.setMinimumSize(850, 580)
+
+    def _restore_splitter_state(self):
+        """Restore the user layout, retaining the established default on bad data."""
+
+        state = self._splitter_settings.value(SPLITTER_STATE_KEY)
+        if state is None:
+            return False
+        try:
+            if not isinstance(state, QtCore.QByteArray):
+                state = QtCore.QByteArray(state)
+            if state.isEmpty() or not self.splitter.restoreState(state):
+                self.splitter.setSizes(list(DEFAULT_SPLITTER_SIZES))
+                return False
+        except (TypeError, ValueError, RuntimeError):
+            self.splitter.setSizes(list(DEFAULT_SPLITTER_SIZES))
+            return False
+        return True
+
+    @QtCore.Slot(int, int)
+    def _save_splitter_state(self, _position=0, _index=0):
+        """Persist UI-only geometry immediately when the handle is dragged."""
+
+        self._splitter_settings.setValue(
+            SPLITTER_STATE_KEY, self.splitter.saveState()
+        )
+        self._splitter_settings.sync()
 
     def closeEvent(self, event):
         self.shutdown()

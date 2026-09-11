@@ -12,3 +12,9 @@
 - 场景事务必须可安全回滚，避免 idle Undo 污染，关闭时解绑回调和定时器。
 - 不修改 Autodesk 安装文件，不随仓库分发 Autodesk 资产或源码。
 - commit 前对暂存文件运行 tools/check_repository.py、检查 git status，并运行相关回归。Release／baseline 或广泛生命周期改动需完整回归。
+
+## Maya UI 自动化安全
+
+- 禁止对 Maya 使用 Computer Use、synthetic mouse 或 synthetic keyboard，尤其禁止自动点击 MotionMaker hierarchy；这些操作可能触发 Maya 2027.2 native crash。
+- 调查优先使用源码审计、独立 mayapy／disposable scene、cmds／OpenMaya probe 与 isolated Qt/offscreen tests。读取磁盘场景时使用独立 mayapy、`executeScriptNodes=False`、不保存，必要时事务后 Undo。
+- 无法自动可靠验证的真实 UI 行为只列出 manual acceptance steps，不为追求自动验收承担 native crash 风险。

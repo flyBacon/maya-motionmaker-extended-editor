@@ -127,7 +127,7 @@ for _cycle in range(3):
     assert clip_widget.paste_initial_pose_button.text() == "Paste Init. Pose"
     assert clip_widget.delete_clip_keys_button.text() == "Clear Clip Keys"
     assert clip_widget.generate_button.text() == "(Re)Generate Clip"
-    assert clip_widget.generate_selection_button.text() == "(Re)Generate Selection"
+    assert clip_widget.generate_selection_button.text() == "Gen. Sel."
     assert not clip_widget.generate_selection_button.isEnabled()
     assert clip_widget.authoring_label.width() >= clip_widget.root_motion_label.fontMetrics().horizontalAdvance("ROOT MOTION")
     assert clip_widget.simplify_root_button.text() == "Simplify Range"
