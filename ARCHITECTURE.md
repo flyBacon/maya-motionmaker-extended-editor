@@ -45,7 +45,7 @@ closeCommand 同步停掉定时器、场景回调和事件过滤器，释放 wid
 |---|---|
 | `clip_manager`, `introspection` | Clip 记录、UUID 解析、含端点时间范围、场景元数据、原生 Generate/Selection |
 | `clip_ui` | 表格、控件、按 record 绑定的显示和场景回调 |
-| `generator_management`, `path_management`, `path_authoring` | 安全创建／删除 Generator 和 Path，原生创作通道 |
+| `generator_management`, `path_management`, `path_authoring` | 安全创建／删除 Generator 和 Path，原生创作及区间镜像 |
 | `pose_keys` | 限定范围的姿势复制粘贴、放置、初始姿势恢复 |
 | `root_guide`, `root_motion`, `jump_root` | 整合式可编辑 Guide、canonical 烘焙、验证与有限 Jump 分析 |
 | `character_export`, `reference_mesh`, `export_organization` | 引用实例身份、production 拓扑、静态参考网格和导出组织 |
@@ -135,3 +135,9 @@ weighted animCurve 会按新区间之外的邻接关系重算首个实际 copied
 若上述严格检查仍失败，UI 保留具体 animCurve/channel 名称，并用中英文提示检查目标区间之前的 Path key。相邻 key 的非 Step tangent 可能改变 Maya 粘贴边界的 tangent/weight；工具只解释处理建议，不自动修改 key，也不放宽 verifier。
 
 Source joints、Visualization、Guide、canonical、Jump、Prep、exporter mapping、trails 都不复制。成功后刷新并选中新 record；普通选择逻辑对时间／视图／现有 trail 的调整也包含在同一个命名 Undo chunk。Undo/Redo 覆盖新 record 和 Path keys；新的 Clip 等待用户自行 Generate/Extract/Bake。
+
+## Path Mirror
+
+AUTHORING 控件分为 `CLIPS` 与 `GENERATE` 两行。Mirror Path 位于 Duplicate Clip 后，轴选择只保存当前 UI 选择；按钮才执行场景操作。Z 镜像以 world Z 轴为基准，对当前 Clip Pre–Post 内已有 `translateX` keys 乘 `-1`；X 镜像同理处理 `translateZ`。MotionMaker shape 的 `orientation` 是相对 Path direction 的有符号 offset，反射会翻转手性，因此两种轴都对区间内已有 orientation keys 乘 `-1`。`alignment`、`speedRamp` 和其它无方向 scalar attrs 不变，缺少的 key 不创建。
+
+实现使用 Maya 原生 `scaleKey(valueScale=-1, valuePivot=0)`，只接受直接、唯一、可写且由 Maya time 驱动的 animCurve。执行前检查同一 Path 没有其它 managed Clip 的 reserved ownership 重叠；执行后验证全曲线 key count/time、目标 values、tangent type/weight/lock、weighted/infinity/UUID，以及范围外完整 key snapshot。Fixed tangent angle 随 value reflection 反号。所有目标 channel 位于一个命名 Undo chunk；失败时 Undo 并核对快照。该操作不修改 Clip、Guide、canonical、Prep 或 exporter metadata，也不切换当前 Clip。

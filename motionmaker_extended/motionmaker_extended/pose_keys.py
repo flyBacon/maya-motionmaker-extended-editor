@@ -237,7 +237,7 @@ def smart_copy_plan(
     context = float(clip_manager.context_frames())
     lower_bound = (
         timing.reserved_start
-        if current < record.start_frame - TIME_TOLERANCE
+        if current <= record.start_frame
         else float(record.start_frame)
     )
     # Intentional inclusive policy: C historical frames plus Current = C+1

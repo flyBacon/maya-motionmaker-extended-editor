@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+import math
+
 import maya.cmds as cmds
 from maya.plugin.motionMaker.nodes.momagenerator import node_interface as generator_interface
 
-from . import motion_trails
+from . import clip_manager, motion_trails
 
 
 NON_KEYABLE_CHANNELS = (
@@ -17,6 +20,191 @@ NON_KEYABLE_CHANNELS = (
     "scaleZ",
     "visibility",
 )
+
+MIRROR_CHUNK = "MotionMaker Extended Mirror Path"
+MIRROR_AXES = ("Z", "X")
+
+
+class PathMirrorError(clip_manager.ClipManagerError):
+    pass
+
+
+@dataclass(frozen=True)
+class PathMirrorResult:
+    path: str
+    axis: str
+    start: float
+    end: float
+    channels: tuple[str, ...]
+    key_count: int
+
+
+def mirror_clip_path(manager, record_or_id, axis="Z") -> PathMirrorResult:
+    """Mirror current Clip Path keys in-place with one native Undo chunk.
+
+    ``orientation`` is MotionMaker's signed path-direction offset, so reflection
+    across either world axis reverses its sign along with the perpendicular
+    translation channel. Alignment, speed and all other scalar authoring data
+    remain untouched.
+    """
+
+    axis = str(axis).upper()
+    if axis not in MIRROR_AXES:
+        raise PathMirrorError("Mirror axis must be Z or X.")
+    manager.load()
+    record = manager.get(record_or_id) if isinstance(record_or_id, str) else record_or_id
+    resolved = manager.resolve(record)
+    path = clip_manager.path_for_generator(resolved.generator)
+    if not path:
+        raise PathMirrorError(f'Clip "{record.name}" has no connected Path Locator.')
+    path = motion_trails.require_path(path)
+    timing = manager.timing(record)
+    _assert_mirror_range_ownership(manager, record, path, timing)
+
+    translation = "translateX" if axis == "Z" else "translateZ"
+    targets = [(path, translation)]
+    path_shapes = [
+        node for node in (cmds.listRelatives(path, shapes=True, fullPath=True) or [])
+        if cmds.nodeType(node) == "momaPathLocator"
+    ]
+    if len(path_shapes) != 1:
+        raise PathMirrorError("Path Locator shape ownership is ambiguous: " + path)
+    targets.append((path_shapes[0], "orientation"))
+
+    from .timeline_relocation import _curves, curve_snapshot, _equivalent
+
+    affected = []
+    for node, channel in targets:
+        curves = _curves(node, (channel,))
+        if len(curves) > 1:
+            raise PathMirrorError("Animated channel ownership is ambiguous: " + node + "." + channel)
+        if not curves:
+            continue
+        curve = next(iter(curves))
+        times = cmds.keyframe(
+            curve,
+            query=True,
+            time=(timing.reserved_start, timing.reserved_end),
+            timeChange=True,
+        ) or []
+        if times:
+            affected.append((curve, node + "." + channel, len(times)))
+    if not affected:
+        raise PathMirrorError(
+            f'No mirrorable Path keys in Clip context '
+            f'{timing.reserved_start:g}–{timing.reserved_end:g}.'
+        )
+    if not cmds.undoInfo(query=True, state=True):
+        raise PathMirrorError("Mirror Path requires Maya Undo to be enabled.")
+
+    before = {curve: curve_snapshot(curve) for curve, _plug, _count in affected}
+    wrote = False
+    chunk_open = False
+    try:
+        cmds.undoInfo(openChunk=True, chunkName=MIRROR_CHUNK)
+        chunk_open = True
+        for curve, _plug, _count in affected:
+            cmds.scaleKey(
+                curve,
+                time=(timing.reserved_start, timing.reserved_end),
+                valueScale=-1.0,
+                valuePivot=0.0,
+            )
+            wrote = True
+        for curve, _plug, _count in affected:
+            after = curve_snapshot(curve)
+            if not _mirror_snapshot_valid(
+                before[curve], after, timing.reserved_start, timing.reserved_end, _equivalent
+            ):
+                raise PathMirrorError("Native Path mirror verification failed: " + curve)
+        cmds.undoInfo(closeChunk=True)
+        chunk_open = False
+    except Exception as error:
+        if chunk_open:
+            cmds.undoInfo(closeChunk=True)
+        if not wrote:
+            raise
+        if cmds.undoInfo(query=True, undoName=True) != MIRROR_CHUNK:
+            raise PathMirrorError("Mirror Path rollback blocked: Undo queue changed.") from error
+        try:
+            cmds.undo()
+            if any(
+                not _equivalent(snapshot, curve_snapshot(curve))
+                for curve, snapshot in before.items()
+            ):
+                raise RuntimeError("Restored Path data differs from snapshot")
+        except Exception as rollback_error:
+            raise PathMirrorError(
+                "Mirror Path rollback failed; recover the scene before editing."
+            ) from rollback_error
+        raise
+
+    return PathMirrorResult(
+        path=path,
+        axis=axis,
+        start=timing.reserved_start,
+        end=timing.reserved_end,
+        channels=tuple(plug for _curve, plug, _count in affected),
+        key_count=sum(count for _curve, _plug, count in affected),
+    )
+
+
+def _assert_mirror_range_ownership(manager, record, path, timing):
+    target_uuid = clip_manager.node_uuid(path)
+    for other in manager.records:
+        if other.record_id == record.record_id:
+            continue
+        try:
+            other_path = clip_manager.path_for_generator(manager.resolve(other).generator)
+        except Exception:
+            continue
+        if not other_path or clip_manager.node_uuid(other_path) != target_uuid:
+            continue
+        other_timing = manager.timing(other)
+        if (
+            timing.reserved_start <= other_timing.reserved_end
+            and timing.reserved_end >= other_timing.reserved_start
+        ):
+            raise PathMirrorError(
+                "Shared Path managed range conflict: " + other.name
+            )
+
+
+def _mirror_snapshot_valid(before, after, start, end, equivalent):
+    if any(not equivalent(before[field], after[field]) for field in ("weighted", "pre", "post", "uuid")):
+        return False
+    if len(before["keys"]) != len(after["keys"]):
+        return False
+    for old, new in zip(before["keys"], after["keys"]):
+        time, value, breakdown, tangent = old
+        new_time, new_value, new_breakdown, new_tangent = new
+        if not equivalent(time, new_time):
+            return False
+        inside = start <= time <= end
+        if not equivalent(-value if inside else value, new_value):
+            return False
+        if not inside:
+            if not equivalent(old, new):
+                return False
+            continue
+        if breakdown != new_breakdown:
+            return False
+        for field in (
+            "inTangentType", "outTangentType", "inWeight", "outWeight", "lock", "weightLock"
+        ):
+            if not equivalent(tangent[field], new_tangent[field]):
+                return False
+        # Fixed tangent angles encode slope direction and should reflect in sign.
+        for side in ("in", "out"):
+            field = side + "Angle"
+            if field in tangent and not math.isclose(
+                -float(tangent[field]),
+                float(new_tangent.get(field, float("nan"))),
+                abs_tol=1.0e-7,
+                rel_tol=1.0e-10,
+            ):
+                return False
+    return True
 
 
 def configure_created_path(path: str) -> str:

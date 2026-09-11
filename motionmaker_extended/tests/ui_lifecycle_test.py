@@ -28,6 +28,7 @@ from motionmaker_extended.editor import (
     _EmbeddedMOMAWindow,
 )
 from motionmaker_extended import (
+    clip_manager,
     generator_management,
     motion_trails,
     multigenerator,
@@ -108,16 +109,19 @@ for _cycle in range(3):
     assert clip_widget.animation_mode_button.isChecked()
     assert not clip_widget.root_motion_mode_button.isChecked()
     assert clip_widget.mode_group.exclusive()
-    assert clip_widget.authoring_label.text() == "AUTHORING"
+    assert clip_widget.clips_label.text() == "CLIPS"
+    assert clip_widget.generate_label.text() == "GENERATE"
     assert clip_widget.root_motion_label.text() == "ROOT MOTION"
     assert clip_widget.export_label.text() == "EXPORT"
-    assert clip_widget.authoring_label.width() == clip_widget.export_label.width()
-    assert clip_widget.authoring_label.alignment() & QtCore.Qt.AlignRight
+    assert clip_widget.clips_label.width() == clip_widget.export_label.width()
+    assert clip_widget.generate_label.width() == clip_widget.export_label.width()
+    assert clip_widget.clips_label.alignment() & QtCore.Qt.AlignRight
+    assert clip_widget.generate_label.alignment() & QtCore.Qt.AlignRight
     assert clip_widget.export_label.alignment() & QtCore.Qt.AlignRight
     assert clip_widget.pose_keys_label.text() == "CLIPBOARD"
-    assert clip_widget.pose_keys_label.width() == clip_widget.authoring_label.width()
-    assert clip_widget.mode_label.width() == clip_widget.authoring_label.width()
-    assert clip_widget.root_motion_label.width() == clip_widget.authoring_label.width()
+    assert clip_widget.pose_keys_label.width() == clip_widget.clips_label.width()
+    assert clip_widget.mode_label.width() == clip_widget.clips_label.width()
+    assert clip_widget.root_motion_label.width() == clip_widget.clips_label.width()
     assert clip_widget.mode_label.alignment() & QtCore.Qt.AlignRight
     assert clip_widget.root_motion_label.alignment() & QtCore.Qt.AlignRight
     assert clip_widget.clipboard_status_label.text() == "—"
@@ -127,13 +131,65 @@ for _cycle in range(3):
     assert clip_widget.paste_initial_pose_button.text() == "Paste Init. Pose"
     assert clip_widget.delete_clip_keys_button.text() == "Clear Clip Keys"
     assert clip_widget.generate_button.text() == "(Re)Generate Clip"
-    assert clip_widget.generate_selection_button.text() == "Gen. Sel."
+    assert clip_widget.duplicate_button.text() == "Duplicate Clip"
+    assert clip_widget.mirror_path_button.text() == "Mirror Path"
+    assert not clip_widget.mirror_path_button.isEnabled()
+    assert clip_widget.mirror_axis_combo.currentText() == "Z"
+    assert [
+        clip_widget.mirror_axis_combo.itemText(index)
+        for index in range(clip_widget.mirror_axis_combo.count())
+    ] == ["Z", "X"]
+    assert not clip_widget.mirror_axis_combo.isEnabled()
+    assert clip_widget.delete_button.text() == "Delete Clip"
+    assert clip_widget.generate_selection_button.text() == "(Re)Generate Selection"
     assert not clip_widget.generate_selection_button.isEnabled()
-    assert clip_widget.authoring_label.width() >= clip_widget.root_motion_label.fontMetrics().horizontalAdvance("ROOT MOTION")
+    assert clip_widget.clips_label.width() >= clip_widget.root_motion_label.fontMetrics().horizontalAdvance("ROOT MOTION")
     assert clip_widget.simplify_root_button.text() == "Simplify Range"
     assert not clip_widget.simplify_root_button.isEnabled()
     assert clip_widget.minimumWidth() >= max(
         row.minimumSize().width() for row in clip_widget._action_row_layouts
+    )
+    clips_row = clip_widget._action_row_layouts[1]
+    assert [
+        clips_row.indexOf(widget)
+        for widget in (
+            clip_widget.clips_label,
+            clip_widget.add_button,
+            clip_widget.duration_spin,
+            clip_widget.duplicate_button,
+            clip_widget.mirror_path_button,
+            clip_widget.mirror_axis_combo,
+            clip_widget.delete_button,
+        )
+    ] == sorted(
+        clips_row.indexOf(widget)
+        for widget in (
+            clip_widget.clips_label,
+            clip_widget.add_button,
+            clip_widget.duration_spin,
+            clip_widget.duplicate_button,
+            clip_widget.mirror_path_button,
+            clip_widget.mirror_axis_combo,
+            clip_widget.delete_button,
+        )
+    )
+    generate_row = clip_widget._action_row_layouts[2]
+    assert [
+        generate_row.indexOf(widget)
+        for widget in (
+            clip_widget.generate_label,
+            clip_widget.generate_button,
+            clip_widget.generate_selection_button,
+            clip_widget.delete_clip_keys_button,
+        )
+    ] == sorted(
+        generate_row.indexOf(widget)
+        for widget in (
+            clip_widget.generate_label,
+            clip_widget.generate_button,
+            clip_widget.generate_selection_button,
+            clip_widget.delete_clip_keys_button,
+        )
     )
     assert [
         clip_widget.placement_combo.itemText(index)
@@ -318,6 +374,21 @@ for _cycle in range(3):
         clip_widget.duration_spin.setValue(37)
         clip_widget.add_clip()
         assert clip_widget.table.rowCount() == 1
+        assert clip_widget.mirror_path_button.isEnabled()
+        assert clip_widget.mirror_axis_combo.isEnabled()
+        undo_before_axis = cmds.undoInfo(query=True, undoName=True)
+        clip_widget.mirror_axis_combo.setCurrentText("X")
+        assert cmds.undoInfo(query=True, undoName=True) == undo_before_axis
+        clip_widget.mirror_axis_combo.setCurrentText("Z")
+        original_path_lookup = clip_manager.path_for_generator
+        clip_manager.path_for_generator = lambda _generator: ""
+        clip_widget._update_clip_highlight()
+        assert not clip_widget.mirror_path_button.isEnabled()
+        assert not clip_widget.mirror_axis_combo.isEnabled()
+        clip_manager.path_for_generator = original_path_lookup
+        clip_widget._update_clip_highlight()
+        assert clip_widget.mirror_path_button.isEnabled()
+        assert clip_widget.mirror_axis_combo.isEnabled()
         assert clip_widget.extract_root_button.isEnabled()
         assert not clip_widget.bake_root_button.isEnabled()
         record_id = clip_widget.manager.records[0].record_id

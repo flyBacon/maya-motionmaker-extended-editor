@@ -78,7 +78,7 @@ from motionmaker_extended.clip_ui import ClipManagerWidget
 from motionmaker_extended.editor import _EmbeddedMOMAWindow
 stock=_EmbeddedMOMAWindow(parent=None); widget=ClipManagerWidget(stock)
 widget.refresh(); widget._restore_selection(source.record_id); app.processEvents()
-assert widget.duplicate_button.text()=='Duplicate' and widget.delete_button.text()=='Delete'
+assert widget.duplicate_button.text()=='Duplicate Clip' and widget.delete_button.text()=='Delete Clip'
 cmds.flushUndo(); widget.duplicate_button.click()
 assert len(widget.manager.records)==4
 assert widget.selected_record().name=='B_Copy'

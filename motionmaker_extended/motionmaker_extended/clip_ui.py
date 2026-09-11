@@ -219,10 +219,24 @@ class ClipManagerWidget(QtWidgets.QWidget):
         )
         self.timeline_button = QtWidgets.QPushButton("Manage Timeline…")
         self.timeline_button.clicked.connect(self.manage_timeline)
-        self.duplicate_button = QtWidgets.QPushButton("Duplicate")
+        self.duplicate_button = QtWidgets.QPushButton("Duplicate Clip")
         self.duplicate_button.setToolTip("Duplicate this Clip and its Path keys; generated animation is not copied.")
         self.duplicate_button.setEnabled(False)
-        self.delete_button = QtWidgets.QPushButton("Delete")
+        self.mirror_path_button = QtWidgets.QPushButton("Mirror Path")
+        self.mirror_path_button.setToolTip(
+            "Mirror existing current-Clip Path keys across the selected world axis."
+        )
+        self.mirror_path_button.setEnabled(False)
+        self.mirror_axis_combo = QtWidgets.QComboBox()
+        self.mirror_axis_combo.addItems(path_authoring.MIRROR_AXES)
+        self.mirror_axis_combo.setCurrentText("Z")
+        self.mirror_axis_combo.setFixedWidth(44)
+        self.mirror_axis_combo.setToolTip(
+            "Mirror axis. Z negates Path X; X negates Path Z. "
+            "Changing this does not edit the scene."
+        )
+        self.mirror_axis_combo.setEnabled(False)
+        self.delete_button = QtWidgets.QPushButton("Delete Clip")
         self.extract_root_button = QtWidgets.QPushButton("Extract Root Motion")
         self.extract_root_button.setToolTip(
             "Create/update this Clip's persistent editable Root Motion Guide. "
@@ -267,13 +281,15 @@ class ClipManagerWidget(QtWidgets.QWidget):
         self.maintenance_button.setMenu(maintenance_menu)
         self.generate_button = QtWidgets.QPushButton("(Re)Generate Clip")
         self.generate_selection_button = QtWidgets.QPushButton(
-            "Gen. Sel."
+            "(Re)Generate Selection"
         )
         self.generate_selection_button.setEnabled(False)
         self.generate_selection_button.setToolTip(
             "Shift-select an explicit Time Slider range inside the selected "
             "Clip output Start–End."
         )
+        self.delete_clip_keys_button = QtWidgets.QPushButton("Clear Clip Keys")
+        self.delete_clip_keys_button.clicked.connect(self.delete_clip_keys)
         self.sync_button = QtWidgets.QPushButton("Sync Selected")
         self.sync_button.setToolTip(
             "Sync checked Clips and remove unchecked Extended-owned exporter rows."
@@ -301,6 +317,7 @@ class ClipManagerWidget(QtWidgets.QWidget):
         )
         self.add_button.clicked.connect(self.add_clip)
         self.duplicate_button.clicked.connect(self.duplicate_selected)
+        self.mirror_path_button.clicked.connect(self.mirror_selected_path)
         self.create_trail_checkbox.toggled.connect(self._set_trail_visible)
         self.delete_button.clicked.connect(self.delete_selected)
         self.extract_root_button.clicked.connect(self.extract_root_motion)
@@ -318,7 +335,9 @@ class ClipManagerWidget(QtWidgets.QWidget):
             lambda: self._set_workspace_mode(workspace_mode.ROOT_MOTION)
         )
         self.open_game_exporter_button.clicked.connect(self.open_game_exporter)
-        row_label_texts = ("MODE", "AUTHORING", "CLIPBOARD", "ROOT MOTION", "EXPORT")
+        row_label_texts = (
+            "MODE", "CLIPS", "GENERATE", "CLIPBOARD", "ROOT MOTION", "EXPORT"
+        )
         label_font = QtGui.QFont(self.mode_label.font())
         label_font.setBold(True)
         metrics = QtGui.QFontMetrics(label_font)
@@ -334,23 +353,29 @@ class ClipManagerWidget(QtWidgets.QWidget):
         mode_row.addWidget(self.create_trail_checkbox)
         layout.addLayout(mode_row)
 
-        authoring_buttons = QtWidgets.QHBoxLayout()
-        self.authoring_label = self._action_row_label("AUTHORING", action_label_width)
-        authoring_buttons.addWidget(self.authoring_label)
-        authoring_buttons.addWidget(self._action_separator())
-        authoring_buttons.addWidget(self.add_button)
-        authoring_buttons.addWidget(self.duration_label)
-        authoring_buttons.addWidget(self.duration_spin)
-        authoring_buttons.addWidget(self.duplicate_button)
-        authoring_buttons.addWidget(self.delete_button)
-        authoring_buttons.addWidget(self._action_separator())
-        authoring_buttons.addWidget(self.generate_button)
-        authoring_buttons.addWidget(self.generate_selection_button)
-        self.delete_clip_keys_button = QtWidgets.QPushButton("Clear Clip Keys")
-        self.delete_clip_keys_button.clicked.connect(self.delete_clip_keys)
-        authoring_buttons.addWidget(self.delete_clip_keys_button)
-        authoring_buttons.addStretch(1)
-        layout.addLayout(authoring_buttons)
+        clips_buttons = QtWidgets.QHBoxLayout()
+        self.clips_label = self._action_row_label("CLIPS", action_label_width)
+        clips_buttons.addWidget(self.clips_label)
+        clips_buttons.addWidget(self._action_separator())
+        clips_buttons.addWidget(self.add_button)
+        clips_buttons.addWidget(self.duration_label)
+        clips_buttons.addWidget(self.duration_spin)
+        clips_buttons.addWidget(self.duplicate_button)
+        clips_buttons.addWidget(self.mirror_path_button)
+        clips_buttons.addWidget(self.mirror_axis_combo)
+        clips_buttons.addWidget(self.delete_button)
+        clips_buttons.addStretch(1)
+        layout.addLayout(clips_buttons)
+
+        generate_buttons = QtWidgets.QHBoxLayout()
+        self.generate_label = self._action_row_label("GENERATE", action_label_width)
+        generate_buttons.addWidget(self.generate_label)
+        generate_buttons.addWidget(self._action_separator())
+        generate_buttons.addWidget(self.generate_button)
+        generate_buttons.addWidget(self.generate_selection_button)
+        generate_buttons.addWidget(self.delete_clip_keys_button)
+        generate_buttons.addStretch(1)
+        layout.addLayout(generate_buttons)
 
         pose_buttons = QtWidgets.QHBoxLayout()
         self.pose_keys_label = self._action_row_label("CLIPBOARD", action_label_width)
@@ -441,7 +466,8 @@ class ClipManagerWidget(QtWidgets.QWidget):
         # longest complete controls row.
         self._action_row_layouts = (
             mode_row,
-            authoring_buttons,
+            clips_buttons,
+            generate_buttons,
             pose_buttons,
             root_motion_buttons,
             export_buttons,
@@ -626,6 +652,17 @@ class ClipManagerWidget(QtWidgets.QWidget):
     def _update_clip_highlight(self):
         record = self.selected_record()
         self.duplicate_button.setEnabled(record is not None)
+        mirror_enabled = False
+        if record is not None:
+            try:
+                resolved = self.manager.resolve(record)
+                mirror_enabled = bool(
+                    clip_manager.path_for_generator(resolved.generator)
+                )
+            except Exception:
+                mirror_enabled = False
+        self.mirror_path_button.setEnabled(mirror_enabled)
+        self.mirror_axis_combo.setEnabled(mirror_enabled)
         self._clip_highlight.update(record, animation=not self._workspace_mode.is_root_motion)
 
     def _refresh_guide_markers(self, guide: str, record=None):
@@ -1008,6 +1045,33 @@ class ClipManagerWidget(QtWidgets.QWidget):
         except Exception as exc:
             self.refresh()
             self._show_error("Duplicate Clip", exc)
+
+    @QtCore.Slot()
+    def mirror_selected_path(self):
+        record = self.selected_record()
+        if record is None:
+            return
+        try:
+            result = path_authoring.mirror_clip_path(
+                self.manager,
+                record.record_id,
+                self.mirror_axis_combo.currentText(),
+            )
+            print(
+                "[MOTION MAKER EXTENDED] Mirrored Path:",
+                record.name,
+                "| axis =",
+                result.axis,
+                "| range =",
+                (result.start, result.end),
+                "| keys =",
+                result.key_count,
+                "| channels =",
+                result.channels,
+            )
+            self._restore_selection(record.record_id)
+        except Exception as exc:
+            self._show_error("Mirror Path", exc)
 
     @QtCore.Slot()
     def delete_selected(self):

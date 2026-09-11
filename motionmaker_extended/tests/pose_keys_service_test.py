@@ -79,6 +79,34 @@ for unit, context, expected_start, expected_count in (
     )
 cmds.currentUnit(time="film")
 
+# Smart Copy treats the exact Clip Start as part of its left/context side.
+# Adjacent integer frames retain the established branches.  At 30 fps this
+# production-sized example is inclusive Pre..Start = 31 poses.
+boundary = manager.add("Boundary", generator, action, 2416, 2550)
+cmds.currentUnit(time="ntsc")
+before_start = pose_keys.smart_copy_plan(manager, boundary, 2415)
+at_start = pose_keys.smart_copy_plan(manager, boundary, 2416)
+after_start = pose_keys.smart_copy_plan(manager, boundary, 2417)
+assert (before_start.start, before_start.end, before_start.frame_count) == (
+    2386.0, 2415.0, 30,
+)
+assert (at_start.start, at_start.end, at_start.frame_count) == (
+    2386.0, 2416.0, 31,
+)
+assert at_start.label == "Copy Poses 2386–2416"
+assert (after_start.start, after_start.end, after_start.frame_count) == (
+    2416.0, 2417.0, 2,
+)
+for unit, context in (("film", 24), ("ntscf", 60)):
+    cmds.currentUnit(time=unit)
+    plan = pose_keys.smart_copy_plan(manager, boundary, boundary.start_frame)
+    assert (plan.start, plan.end, plan.frame_count) == (
+        boundary.start_frame - context,
+        boundary.start_frame,
+        context + 1,
+    )
+cmds.currentUnit(time="film")
+
 # Capture Initial Pose before animation is authored.
 initial_node = pose_keys.ensure_initial_pose_snapshot(character)
 assert initial_node and cmds.objExists(initial_node)
@@ -114,6 +142,15 @@ cmds.playbackOptions(selectionVisible=False)
 
 # A maximum 24fps Smart Copy is 25 poses. At another Clip Start it fills
 # exactly Pre..Start, including both inclusive boundary frames.
+cmds.currentUnit(time="ntsc")
+cmds.currentTime(boundary.start_frame)
+boundary_copy = pose_keys.copy_poses(manager, boundary)
+assert (
+    boundary_copy.source_start,
+    boundary_copy.source_end,
+    boundary_copy.frame_count,
+) == (2386.0, 2416.0, 31)
+cmds.currentUnit(time="film")
 cmds.currentTime(90)
 copied = pose_keys.copy_poses(manager, source)
 assert (copied.source_start, copied.source_end, copied.frame_count) == (66.0, 90.0, 25)
