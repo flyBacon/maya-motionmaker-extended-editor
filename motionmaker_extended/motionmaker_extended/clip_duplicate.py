@@ -54,7 +54,7 @@ def _copy_snapshot_equivalent(expected, actual, first_time, last_time):
     return _equivalent(expected, actual)
 
 
-def duplicate_clip(manager, record_id, on_created=None):
+def duplicate_clip(manager, record_id, on_created=None, target_range=None, target_name=None):
     """One undoable copy using Add's allocator; occupied destinations are refused.
 
     on_created lets the table's ordinary focus changes join the same Undo chunk.
@@ -63,7 +63,7 @@ def duplicate_clip(manager, record_id, on_created=None):
     manager.load()
     source = manager.get(record_id)
     resolved = manager.resolve(source)
-    start, end = manager.next_available_range(
+    start, end = target_range or manager.next_available_range(
         resolved.generator, length=source.end_frame-source.start_frame+1)
     old = manager.timing(source)
     new = cm.clip_timing(start, end)
@@ -97,12 +97,17 @@ def duplicate_clip(manager, record_id, on_created=None):
         if keys:
             copies[curve] = keys
     names = {r.name for r in manager.records}
-    base = source.name + '_Copy'
-    name = base
-    index = 2
-    while name in names:
-        name = f'{base}{index}'
-        index += 1
+    if target_name is None:
+        base = source.name + '_Copy'
+        name = base
+        index = 2
+        while name in names:
+            name = f'{base}{index}'
+            index += 1
+    else:
+        name = str(target_name)
+        if name in names:
+            raise cm.ClipManagerError('Duplicate target name already exists: ' + name)
     plug = manager.metadata_node + '.' + cm.DATA_ATTR
     token = cmds.getAttr(plug)
     schema = cmds.getAttr(manager.metadata_node + '.' + cm.SCHEMA_ATTR)

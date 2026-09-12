@@ -46,7 +46,7 @@ Maya standalone 无可用的原生 workspaceControl 指针，因此 offscreen su
 
 ## Clip 高亮与 Duplicate
 
-2026-09-11：Time Slider highlight / Duplicate 初版完整 mayapy 回归 **53/53 通过**（原有 51 项加 2 项）。随后加入 weighted boundary ownership 修复与专项测试，完整回归 **54/54 通过**。新增 splitter 状态测试及 Duplicate 双语建议后，完整回归 **55/55 通过**。Smart Copy Start inclusive 边界与 Path Mirror 完成后，完整回归 **56/56 通过**。
+2026-09-11：Time Slider highlight / Duplicate 初版完整 mayapy 回归 **53/53 通过**（原有 51 项加 2 项）。随后加入 weighted boundary ownership 修复与专项测试，完整回归 **54/54 通过**。新增 splitter 状态测试及 Duplicate 双语建议后，完整回归 **55/55 通过**。Smart Copy Start inclusive 边界与 Path Mirror 完成后，完整回归 **56/56 通过**。2026-09-12 semantic button styling 加入后再次运行完整回归，仍为 **56/56 通过**；Authoring 多选与 batch transaction 加入后为 **58/58 通过**。本次 batch context 修复加入 generation-range 诊断专项后，最终完整回归 **59/59 通过**。
 
 相关独立回归脚本：
 
@@ -57,6 +57,10 @@ Maya standalone 无可用的原生 workspaceControl 指针，因此 offscreen su
 - `path_mirror_test.py`：真实 MotionMaker A/B/C fixture，Path Pre/Post 外有邻接 keys，目标 translation 与 shape orientation 包含 weighted/Step；覆盖 Z/X 原点镜像、方向 offset 几何、key time/count、范围外完整 tangent snapshot、无关 Path attrs、source/Visualization/Guide/canonical/metadata 隔离、当前选择/时间及一次 Undo/Redo。
 
 `pose_keys_service_test.py` 另覆盖 30 fps 的 `Pre=2386 / Start=2416`：Start−1 保持 `2386–2415`，Start 精确帧经真实 copy service 得到 `2386–2416 / 31 poses`，Start+1 保持 `2416–2417`；24/60 fps 的 Start 精确帧均为 C+1 poses。
+
+`ui_lifecycle_test.py` 同时核对全部 semantic button role、集中 stylesheet、统一 disabled selector、primary 明度关系、各色相方向，以及 Simplify/Export 等 neutral 控件无样式覆盖。测试检查 Delete/Clear 前的 expanding spacer，原有测试继续通过按钮 click/controller 路径验证 signal、enable/disable、selection 和 Undo 行为。2026-09-12 局部配色与右对齐调整后 focused UI 测试通过；颜色和 resize 后的最终观感不由 offscreen 测试宣称，仍需真实 Maya dark UI 手工验收。
+
+`authoring_multiselect_test.py` 使用 `561–660 / 3001–3135 / 3751–3845` 的远距离 records 和同 Character 的不同 Generators，覆盖 record_id 驱动的单选、toggle、连续范围、跨 Character 清空、primary、排序/refresh 保持、Export checkbox 独立；同时记录每轮 operation 收到的 Generator/range，检查进度文本，并确认多选时 Clipboard 全部禁用、回到单选后恢复。`authoring_batch_service_test.py` 在真实 Maya curves/metadata 上覆盖预规划双 Duplicate、双 Mirror、双 Clear/Delete、双 Extract/Bake、单一 Undo/Redo，并用第二个 Duplicate 的真实 destination conflict 和第二个 Mirror 的真实 missing-Path failure 验证前一项完整回滚。`generation_range_diagnostic_test.py` 模拟 Generator 报告另一条远距离 Clip 的 generation range；具体 per-frame Visualization keys 完整时只警告，删除其中一帧 key 后仍 hard fail。
 
 最短真实 Maya 验收：
 

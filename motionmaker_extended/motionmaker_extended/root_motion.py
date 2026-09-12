@@ -860,16 +860,16 @@ def validate_visualization_coverage(
             generated_start = float(generation_range[0])
             generated_end = float(generation_range[-1])
             if generated_start > start + KEY_TIME_TOLERANCE or generated_end < end - KEY_TIME_TOLERANCE:
-                raise RootMotionError(
+                warnings.append(
                     "Generator generation_range does not cover the Clip output: "
-                    f"{generated_start:g}-{generated_end:g} vs {start:g}-{end:g}."
+                    f"{generated_start:g}-{generated_end:g} vs {start:g}-{end:g}. "
+                    "Concrete per-frame Visualization keys cover the Clip, so "
+                    "generation_range was treated as diagnostic only."
                 )
         else:
             warnings.append(
                 "Generator did not report generation_range; per-frame Visualization keys were used."
             )
-    except RootMotionError:
-        raise
     except Exception:
         warnings.append(
             "Generator generation_range could not be queried; per-frame Visualization keys were used."

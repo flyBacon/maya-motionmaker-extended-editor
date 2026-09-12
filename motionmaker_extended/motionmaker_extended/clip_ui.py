@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from functools import partial
 
 import maya.OpenMaya as om
@@ -10,6 +11,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from shiboken6 import isValid
 
 from . import (
+    authoring_batch,
     clip_manager,
     clip_duplicate,
     clip_highlight,
@@ -21,6 +23,7 @@ from . import (
     reference_mesh,
     root_guide,
     root_motion,
+    ui_style,
     viewport_focus,
     workspace_mode,
 )
@@ -77,6 +80,40 @@ class _ClipNameItem(QtWidgets.QTableWidgetItem):
         return self.sort_rank < other.sort_rank
 
 
+class _ClipTable(QtWidgets.QTableWidget):
+    """Expose physical row presses before Qt applies ExtendedSelection."""
+
+    authoringMousePress = QtCore.Signal(int, int, object)
+
+    def mousePressEvent(self, event):
+        index = self.indexAt(event.position().toPoint())
+        if index.isValid():
+            self.authoringMousePress.emit(index.row(), index.column(), event.modifiers())
+        super().mousePressEvent(event)
+
+
+class _AuthoringSelectionDelegate(QtWidgets.QStyledItemDelegate):
+    """Give the primary row a stronger blue than secondary selections."""
+
+    PRIMARY = QtGui.QColor("#416a80")
+    SECONDARY = QtGui.QColor("#364c58")
+
+    def paint(self, painter, option, index):
+        if option.state & QtWidgets.QStyle.State_Selected:
+            table = self.parent()
+            item = table.item(index.row(), ClipManagerWidget.COL_NAME)
+            record_id = item.data(QtCore.Qt.UserRole) if item else ""
+            option = QtWidgets.QStyleOptionViewItem(option)
+            option.palette.setColor(
+                QtGui.QPalette.Highlight,
+                self.PRIMARY
+                if record_id == table.property("mmePrimaryRecordId")
+                else self.SECONDARY,
+            )
+            option.palette.setColor(QtGui.QPalette.HighlightedText, QtGui.QColor("#f0f3f5"))
+        super().paint(painter, option, index)
+
+
 class ClipManagerWidget(QtWidgets.QWidget):
     """Editable Clip table backed by scene-persistent Extended metadata."""
 
@@ -108,6 +145,10 @@ class ClipManagerWidget(QtWidgets.QWidget):
         self._selection_guard_prior = None
         self._selection_guard_release_scheduled = False
         self._root_motion_message = ""
+        self._authoring_selected_ids = set()
+        self._primary_record_id = ""
+        self._selection_anchor_id = ""
+        self._pending_primary_record_id = ""
         self._scene_callbacks = []
         self._viewport_focus = viewport_focus.ViewportFocusController(self)
         self._workspace_mode = workspace_mode.WorkspaceModeController()
@@ -137,7 +178,7 @@ class ClipManagerWidget(QtWidgets.QWidget):
         group = QtWidgets.QGroupBox("Animation Clips")
         layout = QtWidgets.QVBoxLayout(group)
         layout.setContentsMargins(4, 6, 4, 6)
-        self.table = QtWidgets.QTableWidget(0, 11)
+        self.table = _ClipTable(0, 11)
         self.table.setHorizontalHeader(
             ExportCheckHeader(
                 QtCore.Qt.Horizontal,
@@ -162,7 +203,8 @@ class ClipManagerWidget(QtWidgets.QWidget):
         )
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
-        self.table.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
+        self.table.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
+        self.table.setItemDelegate(_AuthoringSelectionDelegate(self.table))
         # QTableWidget's default EditKeyPressed trigger lets W/E/R/S begin an
         # editor on the current Name/Start/End item. Authoring hotkeys must go
         # to Maya; text/number editing is intentionally double-click only.
@@ -195,6 +237,7 @@ class ClipManagerWidget(QtWidgets.QWidget):
             self.table.setColumnWidth(column, width)
         self.table.itemChanged.connect(self._item_changed)
         self.table.itemSelectionChanged.connect(self._selection_changed)
+        self.table.authoringMousePress.connect(self._before_authoring_mouse_press)
         self.table.cellClicked.connect(self._cell_clicked)
         layout.addWidget(self.table)
 
@@ -363,8 +406,8 @@ class ClipManagerWidget(QtWidgets.QWidget):
         clips_buttons.addWidget(self.duplicate_button)
         clips_buttons.addWidget(self.mirror_path_button)
         clips_buttons.addWidget(self.mirror_axis_combo)
-        clips_buttons.addWidget(self.delete_button)
         clips_buttons.addStretch(1)
+        clips_buttons.addWidget(self.delete_button)
         layout.addLayout(clips_buttons)
 
         generate_buttons = QtWidgets.QHBoxLayout()
@@ -373,8 +416,8 @@ class ClipManagerWidget(QtWidgets.QWidget):
         generate_buttons.addWidget(self._action_separator())
         generate_buttons.addWidget(self.generate_button)
         generate_buttons.addWidget(self.generate_selection_button)
-        generate_buttons.addWidget(self.delete_clip_keys_button)
         generate_buttons.addStretch(1)
+        generate_buttons.addWidget(self.delete_clip_keys_button)
         layout.addLayout(generate_buttons)
 
         pose_buttons = QtWidgets.QHBoxLayout()
@@ -395,6 +438,23 @@ class ClipManagerWidget(QtWidgets.QWidget):
         self.smart_paste_button.setFixedWidth(112)
         self.paste_initial_pose_button = QtWidgets.QPushButton("Paste Init. Pose")
         self.paste_initial_pose_button.setFixedWidth(108)
+        ui_style.apply_button_roles(
+            (
+                (self.add_button, "clip_primary"),
+                (self.duplicate_button, "clip_secondary"),
+                (self.mirror_path_button, "clip_secondary"),
+                (self.delete_button, "destructive"),
+                (self.generate_button, "generate_primary"),
+                (self.generate_selection_button, "generate_secondary"),
+                (self.delete_clip_keys_button, "destructive"),
+                (self.copy_selection_button, "copy_secondary"),
+                (self.copy_poses_button, "copy_primary"),
+                (self.smart_paste_button, "paste_primary"),
+                (self.paste_initial_pose_button, "paste_secondary"),
+                (self.extract_root_button, "root_primary"),
+                (self.bake_root_button, "root_primary"),
+            )
+        )
         self.placement_combo = QtWidgets.QComboBox()
         self.placement_combo.addItem(
             "All on Path", pose_keys.PLACEMENT_ALL_ON_PATH
@@ -409,10 +469,11 @@ class ClipManagerWidget(QtWidgets.QWidget):
         )
         placement_index = self.placement_combo.findData(placement)
         self.placement_combo.setCurrentIndex(max(0, placement_index))
-        self.placement_combo.setToolTip(
+        self._placement_tooltip = (
             "Stock MotionMaker Placement. All on Path uses native :single; "
             "Relative to Anchor Point uses native :group. Anchor is always Back."
         )
+        self.placement_combo.setToolTip(self._placement_tooltip)
         self.copy_selection_button.clicked.connect(self.copy_selection)
         self.copy_poses_button.clicked.connect(self.copy_poses)
         self.smart_paste_button.clicked.connect(self.smart_paste)
@@ -550,6 +611,9 @@ class ClipManagerWidget(QtWidgets.QWidget):
             self._root_motion_message = ""
             self._recover_temporary_export_builds()
             self._workspace_mode.reset_for_scene_change()
+            self._authoring_selected_ids.clear()
+            self._primary_record_id = ""
+            self._selection_anchor_id = ""
             self.animation_mode_button.setChecked(True)
             self.manager.load()
             self.refresh()
@@ -583,7 +647,8 @@ class ClipManagerWidget(QtWidgets.QWidget):
     def refresh(self):
         if self._shutdown:
             return
-        selected_id = self.selected_record_id()
+        selected_ids = set(self._authoring_selected_ids)
+        primary_id = self._primary_record_id
         self._workspace_mode.refresh()
         self._refreshing = True
         try:
@@ -601,6 +666,11 @@ class ClipManagerWidget(QtWidgets.QWidget):
                 f"{_format_frame(context)} frames @ {_format_fps(fps)} fps — "
                 "reserved ranges protected per Character"
             )
+            if len(self._authoring_selected_ids) > 1:
+                summary = (
+                    f"{len(self._authoring_selected_ids)} Clips selected for authoring — "
+                    + summary
+                )
             if self._root_motion_message:
                 summary += "\n" + self._root_motion_message
             character = self._current_character()
@@ -617,18 +687,14 @@ class ClipManagerWidget(QtWidgets.QWidget):
                 except Exception:
                     pass
             self.summary.setText(summary)
-            self._restore_selection(selected_id)
+            self._restore_authoring_selection(selected_ids, primary_id)
             record = self.selected_record()
-            self.extract_root_button.setEnabled(bool(record))
             guide_state = (
                 root_guide.state(self.manager, record)
                 if record
                 else root_guide.RootGuideState(
                     root_guide.GUIDE_STATE_MISSING, "—", "Select a Clip."
                 )
-            )
-            self.bake_root_button.setEnabled(
-                bool(record) and guide_state.state == root_guide.GUIDE_STATE_CURRENT
             )
             self.extract_root_button.setText(
                 "Re-extract Root Motion"
@@ -645,25 +711,42 @@ class ClipManagerWidget(QtWidgets.QWidget):
             )
             self.rebuild_reference_action.setEnabled(bool(self._current_character()))
             self._refresh_pose_keys_ui()
+            self._refresh_batch_action_buttons()
         finally:
             self._refreshing = False
         self._update_clip_highlight()
 
     def _update_clip_highlight(self):
         record = self.selected_record()
-        self.duplicate_button.setEnabled(record is not None)
-        mirror_enabled = False
-        if record is not None:
-            try:
-                resolved = self.manager.resolve(record)
-                mirror_enabled = bool(
-                    clip_manager.path_for_generator(resolved.generator)
-                )
-            except Exception:
-                mirror_enabled = False
-        self.mirror_path_button.setEnabled(mirror_enabled)
-        self.mirror_axis_combo.setEnabled(mirror_enabled)
+        self._refresh_batch_action_buttons()
         self._clip_highlight.update(record, animation=not self._workspace_mode.is_root_motion)
+
+    def _refresh_batch_action_buttons(self):
+        records = self.authoring_records()
+        has_records = bool(records)
+        valid = has_records and all(self.manager.status(record) == "OK" for record in records)
+        mirror_valid = valid
+        if mirror_valid:
+            for record in records:
+                try:
+                    resolved = self.manager.resolve(record)
+                    if not clip_manager.path_for_generator(resolved.generator):
+                        mirror_valid = False
+                        break
+                except Exception:
+                    mirror_valid = False
+                    break
+        bake_valid = valid and all(
+            root_guide.state(self.manager, record).state == root_guide.GUIDE_STATE_CURRENT
+            for record in records
+        )
+        self.duplicate_button.setEnabled(valid)
+        self.mirror_path_button.setEnabled(mirror_valid)
+        self.mirror_axis_combo.setEnabled(mirror_valid)
+        self.delete_button.setEnabled(has_records)
+        self.delete_clip_keys_button.setEnabled(valid)
+        self.extract_root_button.setEnabled(valid)
+        self.bake_root_button.setEnabled(bake_valid)
 
     def _refresh_guide_markers(self, guide: str, record=None):
         if not guide:
@@ -782,6 +865,7 @@ class ClipManagerWidget(QtWidgets.QWidget):
         self.guide_status_label.setToolTip(guide_state.detail)
         self._refresh_guide_markers(guide_state.guide, record)
         self._refresh_simplify_button(record, guide_state.guide)
+        self._refresh_batch_action_buttons()
         for row in range(self.table.rowCount()):
             item = self.table.item(row, self.COL_NAME)
             if not item or item.data(QtCore.Qt.UserRole) != record.record_id:
@@ -1033,68 +1117,232 @@ class ClipManagerWidget(QtWidgets.QWidget):
             self._show_error("Add Clip", exc)
 
     def duplicate_selected(self):
-        record = self.selected_record()
-        if record is None:
+        records = self.authoring_records()
+        if not records:
             return
-        def created(new_record):
-            self.refresh()
-            self._restore_selection(new_record.record_id)
-            self.focus_selected()
         try:
-            clip_duplicate.duplicate_clip(self.manager, record.record_id, on_created=created)
+            self._require_same_character_batch(records)
+            if len(records) == 1:
+                def created_one(new_record):
+                    self._authoring_selected_ids = {new_record.record_id}
+                    self._primary_record_id = new_record.record_id
+                    self._selection_anchor_id = new_record.record_id
+                    self.refresh()
+                    self.focus_selected()
+                clip_duplicate.duplicate_clip(
+                    self.manager, records[0].record_id, on_created=created_one
+                )
+                return
+            else:
+                plans = self._plan_batch_duplicates(records)
+                plans_by_id = {
+                    record.record_id: (target_range, name)
+                    for record, target_range, name in plans
+                }
+
+                def duplicate_one(record):
+                    target_range, name = plans_by_id[record.record_id]
+                    return clip_duplicate.duplicate_clip(
+                        self.manager,
+                        record.record_id,
+                        target_range=target_range,
+                        target_name=name,
+                    )
+
+                created = self._run_authoring_records(
+                    "Duplicate Clip",
+                    "MotionMaker Extended Duplicate Clips",
+                    records,
+                    duplicate_one,
+                )
+                created_ids = [record.record_id for record in created]
+            self.manager.load()
+            self._authoring_selected_ids = set(created_ids)
+            self._primary_record_id = created_ids[-1]
+            self._selection_anchor_id = self._primary_record_id
+            self.refresh()
+            self.focus_selected()
         except Exception as exc:
+            self.manager.load()
             self.refresh()
             self._show_error("Duplicate Clip", exc)
 
+    def _plan_batch_duplicates(self, records):
+        planning = clip_manager.ClipManager(auto_load=False)
+        planning.records = deepcopy(self.manager.records)
+        names = {record.name for record in planning.records}
+        plans = []
+        for index, source in enumerate(records):
+            resolved = self.manager.resolve(source)
+            length = source.end_frame - source.start_frame + 1.0
+            target_range = planning.next_available_range(resolved.generator, length=length)
+            base = source.name + "_Copy"
+            name = base
+            suffix = 2
+            while name in names:
+                name = f"{base}{suffix}"
+                suffix += 1
+            names.add(name)
+            plans.append((source, target_range, name))
+            planning.records.append(
+                clip_manager.ClipRecord(
+                    record_id=f"__batch_duplicate_{index}",
+                    name=name,
+                    generator_uuid=source.generator_uuid,
+                    action_style_uuid=source.action_style_uuid,
+                    start_frame=target_range[0],
+                    end_frame=target_range[1],
+                )
+            )
+        return plans
+
     @QtCore.Slot()
     def mirror_selected_path(self):
-        record = self.selected_record()
-        if record is None:
+        records = self.authoring_records()
+        if not records:
             return
+        axis = self.mirror_axis_combo.currentText()
         try:
-            result = path_authoring.mirror_clip_path(
-                self.manager,
-                record.record_id,
-                self.mirror_axis_combo.currentText(),
+            self._require_same_character_batch(records)
+            if len(records) == 1:
+                results = [path_authoring.mirror_clip_path(
+                    self.manager, records[0].record_id, axis
+                )]
+            else:
+                results = self._run_authoring_records(
+                    "Mirror Path",
+                    "MotionMaker Extended Mirror Paths",
+                    records,
+                    lambda record: path_authoring.mirror_clip_path(
+                        self.manager, record.record_id, axis
+                    ),
+                )
+            if len(results) == 1:
+                result = results[0]
+                print(
+                    "[MOTION MAKER EXTENDED] Mirrored Path:",
+                    records[0].name,
+                    "| axis =",
+                    result.axis,
+                    "| range =",
+                    (result.start, result.end),
+                    "| keys =",
+                    result.key_count,
+                    "| channels =",
+                    result.channels,
+                )
+            else:
+                print(
+                    "[MOTION MAKER EXTENDED] Mirrored Paths:",
+                    len(results),
+                    "| axis =",
+                    axis,
+                )
+            self._restore_authoring_selection(
+                {record.record_id for record in records}, self._primary_record_id
             )
-            print(
-                "[MOTION MAKER EXTENDED] Mirrored Path:",
-                record.name,
-                "| axis =",
-                result.axis,
-                "| range =",
-                (result.start, result.end),
-                "| keys =",
-                result.key_count,
-                "| channels =",
-                result.channels,
-            )
-            self._restore_selection(record.record_id)
         except Exception as exc:
+            self.manager.load()
+            self.refresh()
             self._show_error("Mirror Path", exc)
 
     @QtCore.Slot()
     def delete_selected(self):
-        record = self.selected_record()
-        if record is None:
+        records = self.authoring_records()
+        if not records:
             return
+        names = ", ".join(record.name for record in records[:5])
+        if len(records) > 5:
+            names += f", … ({len(records)} total)"
+        question = (
+            f'Delete Clip "{records[0].name}"?\n\nGenerated joint keys are not deleted.'
+            if len(records) == 1
+            else f"Delete selected Clip(s)?\n\n{names}\n\nGenerated joint keys are not deleted."
+        )
         answer = QtWidgets.QMessageBox.question(
             self,
             "Delete Clip",
-            f'Delete Clip "{record.name}"?\n\nGenerated joint keys are not deleted.',
+            question,
             QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.Cancel,
             QtWidgets.QMessageBox.Cancel,
         )
         if answer != QtWidgets.QMessageBox.Yes:
             return
         try:
-            guide = root_guide.guide_for_record(record)
-            if guide:
-                root_guide.delete_for_record(record)
-            self.manager.delete(record.record_id)
+            self._require_same_character_batch(records)
+            if len(records) == 1:
+                self._delete_one_clip(records[0])
+            else:
+                self._run_authoring_records(
+                    "Delete Clip",
+                    "MotionMaker Extended Delete Clips",
+                    records,
+                    self._delete_one_clip,
+                )
+            self._authoring_selected_ids.clear()
+            self._primary_record_id = ""
+            self._selection_anchor_id = ""
             self.refresh()
         except Exception as exc:
+            self.manager.load()
+            self.refresh()
             self._show_error("Delete Clip", exc)
+
+    def _delete_one_clip(self, record):
+        """The original single-Clip delete path, shared by single and batch UI."""
+
+        guide = root_guide.guide_for_record(record)
+        if guide:
+            root_guide.delete_for_record(record)
+        return self.manager.delete(record.record_id)
+
+    def _create_batch_progress_dialog(self, operation_name, total):
+        dialog = QtWidgets.QProgressDialog(self)
+        dialog.setWindowTitle(operation_name)
+        dialog.setRange(0, total)
+        dialog.setValue(0)
+        dialog.setCancelButton(None)
+        dialog.setAutoClose(False)
+        dialog.setAutoReset(False)
+        dialog.setMinimumDuration(250)
+        # Keep the UI thread blocked by the operation. A modal progress dialog's
+        # setValue() pumps the global event loop, which could admit unrelated
+        # Maya edits into the open batch Undo chunk.
+        dialog.setWindowModality(QtCore.Qt.NonModal)
+        dialog.setMinimumWidth(320)
+        return dialog
+
+    def _run_authoring_records(
+        self, operation_name, chunk_name, records, operation
+    ):
+        """Coordinate a batch while leaving every Clip decision to its service."""
+
+        record_ids = tuple(record.record_id for record in records)
+        if len(record_ids) == 1:
+            return [operation(self.manager.get(record_ids[0]))]
+
+        dialog = self._create_batch_progress_dialog(operation_name, len(record_ids))
+
+        def progress(index, total, record):
+            dialog.setLabelText(
+                f"{operation_name}\n\nProcessing {index} / {total}\n{record.name}"
+            )
+            dialog.setValue(index - 1)
+            dialog.repaint()
+
+        try:
+            results = authoring_batch.run_records(
+                self.manager,
+                chunk_name,
+                record_ids,
+                operation,
+                on_progress=progress,
+            )
+            dialog.setValue(len(record_ids))
+            return results
+        finally:
+            dialog.close()
+            dialog.deleteLater()
 
     def focus_selected(self, focus_delay_ms=0):
         record = self.selected_record()
@@ -1269,8 +1517,19 @@ class ClipManagerWidget(QtWidgets.QWidget):
             self.copy_poses_button,
             self.smart_paste_button,
             self.paste_initial_pose_button,
-            self.delete_clip_keys_button,
         )
+        if len(self.authoring_record_ids()) > 1:
+            detail = "Clipboard actions require exactly one Authoring-selected Clip."
+            self.clipboard_status_label.setText("Multiple")
+            self.clipboard_status_label.setToolTip(detail)
+            self.copy_poses_button.setText("Copy Poses")
+            self.smart_paste_button.setText("Paste Pose")
+            for button in buttons:
+                button.setEnabled(False)
+                button.setToolTip(detail)
+            self.placement_combo.setEnabled(False)
+            self.placement_combo.setToolTip(detail)
+            return
         if record is None:
             self.clipboard_status_label.setText("—")
             self.clipboard_status_label.setToolTip("Select a valid Clip first.")
@@ -1304,6 +1563,7 @@ class ClipManagerWidget(QtWidgets.QWidget):
             return
 
         status_label = status.label.removeprefix("Clipboard: ")
+        self.placement_combo.setToolTip(self._placement_tooltip)
         self.clipboard_status_label.setText(status_label)
         self.clipboard_status_label.setToolTip(status.detail)
         self.copy_selection_button.setEnabled(selection_plan.enabled)
@@ -1325,11 +1585,9 @@ class ClipManagerWidget(QtWidgets.QWidget):
             f"Hard-limited to Clip context {_format_frame(timing.reserved_start)}–"
             f"{_format_frame(timing.reserved_end)}; current time does not move."
         )
-        self.delete_clip_keys_button.setEnabled(True)
         self.delete_clip_keys_button.setToolTip(
-            "Delete only MotionMaker Character joint-plug keys in frames "
-            f"{_format_frame(timing.reserved_start)}–"
-            f"{_format_frame(timing.reserved_end)}. Path animation is not affected."
+            "Delete only MotionMaker Character joint-plug keys in each selected "
+            "Clip's reserved range. Path animation is not affected."
         )
 
     def _refresh_generate_selection_button(self, record):
@@ -1425,31 +1683,57 @@ class ClipManagerWidget(QtWidgets.QWidget):
 
     @QtCore.Slot()
     def delete_clip_keys(self):
-        record = self.selected_record()
-        if record is None:
+        records = self.authoring_records()
+        if not records:
             return
         try:
-            result = pose_keys.delete_clip_keys(self.manager, record)
-            root_motion.mark_clip_stale(
-                self.manager,
-                record,
-                reason="Clip-context Character keys were deleted through MotionMaker Extended.",
-            )
-            print(
-                "[MOTION MAKER EXTENDED] Deleted Clip Character keys:",
-                record.name,
-                "| range =",
-                (result.start, result.end),
-                "| plugs =",
-                result.plug_count,
-                "| removed keys =",
-                result.removed_key_count,
-            )
+            self._require_same_character_batch(records)
+            self._require_valid_batch(records, "Clear Clip Keys")
+            if len(records) == 1:
+                results = [self._clear_one_clip(records[0])]
+            else:
+                results = self._run_authoring_records(
+                    "Clear Clip Keys",
+                    "MotionMaker Extended Clear Clip Keys Batch",
+                    records,
+                    self._clear_one_clip,
+                )
+            if len(results) == 1:
+                result = results[0]
+                print(
+                    "[MOTION MAKER EXTENDED] Deleted Clip Character keys:",
+                    records[0].name,
+                    "| range =",
+                    (result.start, result.end),
+                    "| plugs =",
+                    result.plug_count,
+                    "| removed keys =",
+                    result.removed_key_count,
+                )
+            else:
+                print(
+                    "[MOTION MAKER EXTENDED] Cleared Clip Character keys:",
+                    len(results),
+                    "Clip(s) | removed keys =",
+                    sum(result.removed_key_count for result in results),
+                )
             self.refresh()
-            self._restore_selection(record.record_id)
         except Exception as exc:
+            self.manager.load()
+            self.refresh()
             self._show_error("Clear Clip Keys", exc)
         self._viewport_focus.request(0)
+
+    def _clear_one_clip(self, record):
+        """The original single-Clip clear path, shared by single and batch UI."""
+
+        result = pose_keys.delete_clip_keys(self.manager, record)
+        root_motion.mark_clip_stale(
+            self.manager,
+            record,
+            reason="Clip-context Character keys were deleted through MotionMaker Extended.",
+        )
+        return result
 
     @QtCore.Slot(bool)
     def _placement_changed(self, _index):
@@ -1511,51 +1795,78 @@ class ClipManagerWidget(QtWidgets.QWidget):
     def extract_root_motion(self):
         """Populate/update the persistent Guide without touching canonical Bake."""
 
-        record = self.selected_record()
-        if record is None:
+        records = self.authoring_records()
+        if not records:
             return
-        overwrite = False
+        overwrite_ids = set()
         try:
-            guide = root_guide.guide_for_record(record)
-            if guide and root_guide.is_artist_modified(guide, record):
+            self._require_same_character_batch(records)
+            self._require_valid_batch(records, "Extract Root Motion")
+            for record in records:
+                guide = root_guide.guide_for_record(record)
+                if guide and root_guide.is_artist_modified(guide, record):
+                    overwrite_ids.add(record.record_id)
+            if overwrite_ids:
+                names = ", ".join(
+                    record.name for record in records if record.record_id in overwrite_ids
+                )
                 answer = QtWidgets.QMessageBox.question(
                     self,
                     "Re-extract Root Motion",
-                    "This Root Motion Guide contains manual curve edits.\n\n"
-                    "Re-extracting will replace those Guide curves. Continue?",
+                    "These Root Motion Guide ranges contain manual curve edits:\n"
+                    + names
+                    + "\n\nRe-extracting will replace those Guide curves. Continue?",
                     QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.Cancel,
                     QtWidgets.QMessageBox.Cancel,
                 )
                 if answer != QtWidgets.QMessageBox.Yes:
                     return
-                overwrite = True
         except Exception as exc:
             self._show_error("Extract Root Motion", exc)
             return
         QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.BusyCursor)
         try:
-            result = root_motion.extract_root_motion(
-                self.manager, record, overwrite_modified=overwrite
+            def extract_one(record):
+                return root_motion.extract_root_motion(
+                    self.manager,
+                    record,
+                    overwrite_modified=record.record_id in overwrite_ids,
+                )
+
+            results = self._run_authoring_records(
+                "Extract Root Motion",
+                "MotionMaker Extended Extract Root Motion Batch",
+                records,
+                extract_one,
             )
-            self._root_motion_message = (
-                f'Extracted "{result.clip_name}" to editable Root Motion Guide '
-                f"({result.root_policy})."
-            )
+            if len(results) == 1:
+                result = results[0]
+                self._root_motion_message = (
+                    f'Extracted "{result.clip_name}" to editable Root Motion Guide '
+                    f"({result.root_policy})."
+                )
+            else:
+                self._root_motion_message = (
+                    f"Extracted Root Motion for {len(results)} Clip(s)."
+                )
             self.refresh()
-            print(
-                "[MOTION MAKER EXTENDED] Root Motion extracted:",
-                result.guide,
-                "| policy =",
-                result.root_policy,
-                "| auto markers =",
-                (result.jump_bout, result.jump_peak_frame),
-            )
-            for warning in result.warnings:
-                cmds.warning("MotionMaker Extended Root Motion: " + warning)
+            for result in results:
+                print(
+                    "[MOTION MAKER EXTENDED] Root Motion extracted:",
+                    result.guide,
+                    "| policy =",
+                    result.root_policy,
+                    "| auto markers =",
+                    (result.jump_bout, result.jump_peak_frame),
+                )
+                for warning in result.warnings:
+                    cmds.warning("MotionMaker Extended Root Motion: " + warning)
             if self._workspace_mode.is_root_motion:
                 self._last_focused_record_id = ""
                 self.focus_selected()
         except Exception as exc:
+            self.manager.load()
+            self.refresh()
             self._show_error("Extract Root Motion", exc)
         finally:
             QtWidgets.QApplication.restoreOverrideCursor()
@@ -1582,38 +1893,64 @@ class ClipManagerWidget(QtWidgets.QWidget):
     def bake_root_motion(self):
         """Consume the existing Guide and transactionally update canonical Bake."""
 
-        record = self.selected_record()
-        if record is None:
+        records = self.authoring_records()
+        if not records:
             return
         QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.BusyCursor)
         try:
-            result = root_motion.bake_root_motion(self.manager, record)
-            metrics = result.validation
-            self._root_motion_message = (
-                f'Baked "{result.clip_name}" from Root Motion Guide — '
-                f"{metrics.joint_count} joints × {metrics.sample_count} frames — "
-                f"max pose error {metrics.max_pose_translation_error:.6g} units / "
-                f"{metrics.max_pose_orientation_error_degrees:.6g}°"
+            self._require_same_character_batch(records)
+            self._require_valid_batch(records, "Bake Root Motion")
+            invalid = [
+                record.name for record in records
+                if root_guide.state(self.manager, record).state != root_guide.GUIDE_STATE_CURRENT
+            ]
+            if invalid:
+                raise clip_manager.ClipManagerError(
+                    "Every selected Clip needs a current Root Motion Guide before Bake: "
+                    + ", ".join(invalid)
+                )
+            results = self._run_authoring_records(
+                "Bake Root Motion",
+                "MotionMaker Extended Bake Root Motion Batch",
+                records,
+                lambda record: root_motion.bake_root_motion(self.manager, record),
             )
+            metrics = results[-1].validation
+            if len(results) == 1:
+                result = results[0]
+                self._root_motion_message = (
+                    f'Baked "{result.clip_name}" from Root Motion Guide — '
+                    f"{metrics.joint_count} joints × {metrics.sample_count} frames — "
+                    f"max pose error {metrics.max_pose_translation_error:.6g} units / "
+                    f"{metrics.max_pose_orientation_error_degrees:.6g}°"
+                )
+            else:
+                self._root_motion_message = (
+                    f"Baked Root Motion for {len(results)} Clip(s); last validation: "
+                    f"{metrics.joint_count} joints × {metrics.sample_count} frames."
+                )
             self.refresh()
-            print(
-                "[MOTION MAKER EXTENDED] Root Motion Guide baked:",
-                result.export_root,
-                "| policy =",
-                result.root_policy,
-                "| pose translation error =",
-                metrics.max_pose_translation_error,
-                "| pose orientation error degrees =",
-                metrics.max_pose_orientation_error_degrees,
-                "| animation export set =",
-                result.animation_export_set,
-            )
-            for warning in result.warnings:
-                cmds.warning("MotionMaker Extended Root Motion: " + warning)
+            for result in results:
+                print(
+                    "[MOTION MAKER EXTENDED] Root Motion Guide baked:",
+                    result.export_root,
+                    "| policy =",
+                    result.root_policy,
+                    "| pose translation error =",
+                    result.validation.max_pose_translation_error,
+                    "| pose orientation error degrees =",
+                    result.validation.max_pose_orientation_error_degrees,
+                    "| animation export set =",
+                    result.animation_export_set,
+                )
+                for warning in result.warnings:
+                    cmds.warning("MotionMaker Extended Root Motion: " + warning)
             if self._workspace_mode.is_root_motion:
                 self._last_focused_record_id = ""
                 self.focus_selected()
         except Exception as exc:
+            self.manager.load()
+            self.refresh()
             self._show_error("Bake Root Motion", exc)
         finally:
             QtWidgets.QApplication.restoreOverrideCursor()
@@ -1798,7 +2135,8 @@ class ClipManagerWidget(QtWidgets.QWidget):
         if section == self.COL_NAME:
             states = ("timeline", "name_asc", "name_desc")
             self._table_sort = states[(states.index(self._table_sort)+1) % len(states)]
-            selected = self.selected_record_id()
+            selected_ids = set(self._authoring_selected_ids)
+            primary_id = self._primary_record_id
             ranks = {r.record_id: i for i, r in enumerate(self._ordered_table_records())}
             self._refreshing = True
             try:
@@ -1806,7 +2144,7 @@ class ClipManagerWidget(QtWidgets.QWidget):
                     self.table.item(row, self.COL_NAME).sort_rank = ranks[self._record_id_for_row(row)]
                 self.table.sortItems(self.COL_NAME, QtCore.Qt.AscendingOrder)
                 self._update_sort_indicator()
-                self._restore_selection(selected)
+                self._restore_authoring_selection(selected_ids, primary_id)
             finally:
                 self._refreshing = False
             return
@@ -1900,18 +2238,21 @@ class ClipManagerWidget(QtWidgets.QWidget):
     def _selection_changed(self):
         if self._refreshing:
             return
+        selected_ids = self._selected_row_ids()
+        preferred = self._pending_primary_record_id or self._record_id_for_row(
+            self.table.currentRow()
+        )
+        self._pending_primary_record_id = ""
+        if preferred and preferred in selected_ids:
+            self._primary_record_id = preferred
+            self._selection_anchor_id = preferred
+        elif self._primary_record_id not in selected_ids:
+            self._primary_record_id = selected_ids[0] if selected_ids else ""
+        self._authoring_selected_ids = set(selected_ids)
+        self.table.setProperty("mmePrimaryRecordId", self._primary_record_id)
+        self.table.viewport().update()
         record_id = self.selected_record_id()
         self._update_clip_highlight()
-        self.extract_root_button.setEnabled(bool(record_id))
-        guide_state = (
-            root_guide.state(self.manager, record_id)
-            if record_id
-            else None
-        )
-        self.bake_root_button.setEnabled(
-            bool(guide_state)
-            and guide_state.state == root_guide.GUIDE_STATE_CURRENT
-        )
         self.rebuild_reference_action.setEnabled(bool(self._current_character()))
         self._refreshing = True
         try:
@@ -1927,6 +2268,71 @@ class ClipManagerWidget(QtWidgets.QWidget):
             return
         if record_id != self._last_focused_record_id:
             self.focus_selected(focus_delay_ms=self._table_focus_delay())
+
+    def _before_authoring_mouse_press(self, row, column, _modifiers):
+        if self._refreshing or column == self.COL_EXPORT:
+            return
+        record_id = self._record_id_for_row(row)
+        if not record_id:
+            return
+        self._pending_primary_record_id = record_id
+        if self._primary_record_id and (
+            self._record_character_identity(record_id)
+            != self._record_character_identity(self._primary_record_id)
+        ):
+            self._refreshing = True
+            try:
+                self.table.clearSelection()
+                self.table.setCurrentIndex(QtCore.QModelIndex())
+            finally:
+                self._refreshing = False
+            self._authoring_selected_ids.clear()
+            self._primary_record_id = ""
+            self._selection_anchor_id = ""
+
+    def _record_character_identity(self, record_id):
+        if not record_id:
+            return ""
+        try:
+            from .character_export import character_identity
+            return character_identity(self.manager.resolve(record_id).character)
+        except Exception:
+            return ""
+
+    def _selected_row_ids(self):
+        model = self.table.selectionModel()
+        rows = sorted(index.row() for index in (model.selectedRows() if model else []))
+        result = []
+        for row in rows:
+            record_id = self._record_id_for_row(row)
+            if record_id:
+                result.append(record_id)
+        if len(result) > 1:
+            preferred = self._pending_primary_record_id or self._primary_record_id or result[-1]
+            character = self._record_character_identity(preferred)
+            result = [
+                record_id for record_id in result
+                if self._record_character_identity(record_id) == character
+            ]
+            if len(result) != len(rows):
+                self._restore_authoring_selection(result, preferred)
+        return result
+
+    def _require_valid_batch(self, records, operation):
+        invalid = [record.name for record in records if self.manager.status(record) != "OK"]
+        if invalid:
+            raise clip_manager.ClipManagerError(
+                operation + " requires every selected Clip to be valid: " + ", ".join(invalid)
+            )
+
+    def _require_same_character_batch(self, records):
+        identities = {
+            self._record_character_identity(record.record_id) for record in records
+        }
+        if "" in identities or len(identities) != 1:
+            raise clip_manager.ClipManagerError(
+                "Authoring batch selection must belong to one Character."
+            )
 
     @QtCore.Slot(bool)
     def _rebase_start_toggled(self, enabled):
@@ -1953,6 +2359,8 @@ class ClipManagerWidget(QtWidgets.QWidget):
             return
         record_id = self._record_id_for_row(row)
         if not record_id:
+            return
+        if record_id != self.selected_record_id():
             return
         try:
             record = self.manager.get(record_id)
@@ -2023,9 +2431,19 @@ class ClipManagerWidget(QtWidgets.QWidget):
             motion_trails.set_root_motion_trail_visibility(False)
 
     def selected_record_id(self):
-        model = self.table.selectionModel()
-        rows = model.selectedRows() if model else []
-        return self._record_id_for_row(rows[0].row()) if rows else ""
+        live_ids = {record.record_id for record in self.manager.records}
+        return self._primary_record_id if self._primary_record_id in live_ids else ""
+
+    def authoring_record_ids(self):
+        live_ids = {record.record_id for record in self.manager.records}
+        return [
+            record.record_id for record in self._ordered_table_records()
+            if record.record_id in self._authoring_selected_ids
+            and record.record_id in live_ids
+        ]
+
+    def authoring_records(self):
+        return [self.manager.get(record_id) for record_id in self.authoring_record_ids()]
 
     def selected_record(self):
         record_id = self.selected_record_id()
@@ -2041,12 +2459,49 @@ class ClipManagerWidget(QtWidgets.QWidget):
         return item.data(QtCore.Qt.UserRole) if item else ""
 
     def _restore_selection(self, record_id):
-        if not record_id:
-            return
-        for row in range(self.table.rowCount()):
-            if self._record_id_for_row(row) == record_id:
-                self.table.selectRow(row)
-                return
+        if record_id and record_id in self._authoring_selected_ids:
+            record_ids = set(self._authoring_selected_ids)
+        else:
+            record_ids = {record_id} if record_id else set()
+        self._restore_authoring_selection(record_ids, record_id)
+
+    def _restore_authoring_selection(self, record_ids, primary_id=""):
+        live_ids = {record.record_id for record in self.manager.records}
+        record_ids = set(record_ids) & live_ids
+        if primary_id not in record_ids:
+            primary_id = next(
+                (record.record_id for record in self._ordered_table_records()
+                 if record.record_id in record_ids),
+                "",
+            )
+        self._authoring_selected_ids = set(record_ids)
+        self._primary_record_id = primary_id
+        if self._selection_anchor_id not in record_ids:
+            self._selection_anchor_id = primary_id
+        self.table.setProperty("mmePrimaryRecordId", primary_id)
+        selection = self.table.selectionModel()
+        prior_refreshing = self._refreshing
+        self._refreshing = True
+        try:
+            self.table.clearSelection()
+            primary_index = QtCore.QModelIndex()
+            for row in range(self.table.rowCount()):
+                if self._record_id_for_row(row) not in record_ids:
+                    continue
+                index = self.table.model().index(row, self.COL_NAME)
+                selection.select(
+                    index,
+                    QtCore.QItemSelectionModel.Select | QtCore.QItemSelectionModel.Rows,
+                )
+                if self._record_id_for_row(row) == primary_id:
+                    primary_index = index
+            if primary_index.isValid():
+                selection.setCurrentIndex(primary_index, QtCore.QItemSelectionModel.NoUpdate)
+        finally:
+            self._refreshing = prior_refreshing
+        self.table.viewport().update()
+        if not prior_refreshing:
+            self._selection_changed()
 
     def _next_clip_name(self):
         return clip_manager.next_clip_name(self.manager.records)

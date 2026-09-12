@@ -35,6 +35,7 @@ from motionmaker_extended import (
     pose_keys,
     root_guide,
     root_motion,
+    ui_style,
     viewport_focus,
 )
 from motionmaker_extended.clip_ui import ClipManagerWidget
@@ -143,6 +144,61 @@ for _cycle in range(3):
     assert clip_widget.delete_button.text() == "Delete Clip"
     assert clip_widget.generate_selection_button.text() == "(Re)Generate Selection"
     assert not clip_widget.generate_selection_button.isEnabled()
+    semantic_roles = {
+        clip_widget.add_button: "clip_primary",
+        clip_widget.duplicate_button: "clip_secondary",
+        clip_widget.mirror_path_button: "clip_secondary",
+        clip_widget.delete_button: "destructive",
+        clip_widget.generate_button: "generate_primary",
+        clip_widget.generate_selection_button: "generate_secondary",
+        clip_widget.delete_clip_keys_button: "destructive",
+        clip_widget.copy_selection_button: "copy_secondary",
+        clip_widget.copy_poses_button: "copy_primary",
+        clip_widget.smart_paste_button: "paste_primary",
+        clip_widget.paste_initial_pose_button: "paste_secondary",
+        clip_widget.extract_root_button: "root_primary",
+        clip_widget.bake_root_button: "root_primary",
+    }
+    for button, role in semantic_roles.items():
+        assert button.property("mmeSemanticRole") == role
+        assert button.styleSheet() == ui_style.button_style(role)
+        assert "QPushButton:disabled" in button.styleSheet()
+    for neutral in (
+        clip_widget.timeline_button,
+        clip_widget.animation_mode_button,
+        clip_widget.root_motion_mode_button,
+        clip_widget.maintenance_button,
+        clip_widget.simplify_root_button,
+        clip_widget.sync_button,
+        clip_widget.open_game_exporter_button,
+    ):
+        assert not neutral.styleSheet()
+        assert neutral.property("mmeSemanticRole") is None
+
+    def brightness(role):
+        color = ui_style.BUTTON_ROLES[role][0].lstrip("#")
+        red, green, blue = (
+            int(color[index:index + 2], 16) for index in (0, 2, 4)
+        )
+        return (red + green + blue) / 3.0
+    assert brightness("clip_primary") > brightness("clip_secondary")
+    assert brightness("copy_primary") > brightness("copy_secondary")
+    assert brightness("paste_primary") > brightness("paste_secondary")
+    root_rgb = tuple(
+        int(ui_style.BUTTON_ROLES["root_primary"][0][index:index + 2], 16)
+        for index in (1, 3, 5)
+    )
+    copy_rgb = tuple(
+        int(ui_style.BUTTON_ROLES["copy_primary"][0][index:index + 2], 16)
+        for index in (1, 3, 5)
+    )
+    paste_rgb = tuple(
+        int(ui_style.BUTTON_ROLES["paste_primary"][0][index:index + 2], 16)
+        for index in (1, 3, 5)
+    )
+    assert root_rgb[2] > root_rgb[1] > root_rgb[0]
+    assert copy_rgb[0] > copy_rgb[1] > copy_rgb[2]
+    assert paste_rgb[1] > paste_rgb[2] > paste_rgb[0]
     assert clip_widget.clips_label.width() >= clip_widget.root_motion_label.fontMetrics().horizontalAdvance("ROOT MOTION")
     assert clip_widget.simplify_root_button.text() == "Simplify Range"
     assert not clip_widget.simplify_root_button.isEnabled()
@@ -173,6 +229,11 @@ for _cycle in range(3):
             clip_widget.delete_button,
         )
     )
+    delete_spacer = clips_row.itemAt(
+        clips_row.indexOf(clip_widget.delete_button) - 1
+    ).spacerItem()
+    assert delete_spacer is not None
+    assert delete_spacer.sizePolicy().horizontalPolicy() == QtWidgets.QSizePolicy.Expanding
     generate_row = clip_widget._action_row_layouts[2]
     assert [
         generate_row.indexOf(widget)
@@ -191,6 +252,11 @@ for _cycle in range(3):
             clip_widget.delete_clip_keys_button,
         )
     )
+    clear_spacer = generate_row.itemAt(
+        generate_row.indexOf(clip_widget.delete_clip_keys_button) - 1
+    ).spacerItem()
+    assert clear_spacer is not None
+    assert clear_spacer.sizePolicy().horizontalPolicy() == QtWidgets.QSizePolicy.Expanding
     assert [
         clip_widget.placement_combo.itemText(index)
         for index in range(clip_widget.placement_combo.count())

@@ -91,7 +91,15 @@ Source/Path 的 key 归属由节点身份和 Clip 时间范围判断，不能追
 
 表格排序状态只属于窗口：`timeline / name_asc / name_desc`。默认 Start 升序；点击 Name 依次为名字升序、降序、时间顺序。同名始终以 Start 升序为次级排序。整行及绑定控件一起移动；按 record 保留选择和状态，排序保护避免触发 Maya selection 或 workspace 写入，刷新保留排序模式。
 
+表格的 Authoring selection 与 Export checkbox 是两套独立状态。Export checkbox 继续保存到 scene metadata 并只供 Game Exporter 使用；Authoring selection 仅保存在 `ClipManagerWidget` 的 `record_id` 集合中，关闭或换 scene 即丢弃。普通点击、Cmd/Ctrl toggle、Shift 连选沿用 Qt ExtendedSelection；跨 Character 点击会先清空旧集合。最后明确点击且仍被选中的 record 是 primary，继续驱动 Path、playback、Time Slider、Clipboard 与 Generate；其它选中 record 只参与明确支持的批操作。delegate 用强蓝显示 primary、较弱蓝显示 secondary，排序和 refresh 只重新投影这些 record identities。
+
+Duplicate、Mirror Path、Delete、Clear Clip Keys、Extract 与 Bake 支持同 Character 原子批处理。Duplicate 先用只读的临时 records 模型规划全部 first-fit ranges，再开始复制；其它操作先检查全组选项的基本前置条件。`authoring_batch.run_records()` 只保存稳定的可见顺序 `record_id`，每轮重新从 manager 取 record，再调用与单条按钮相同的 service；Generator、Path、Guide、canonical 与时间范围全部由该 service 按当前 record 自行解析。协调层只提供进度显示及一个外层命名 Undo chunk，任一项异常会撤销整个 chunk 并 reload metadata，不做 partial success。多选时整个 Clipboard 行禁用；回到单选后恢复原有动态规则。Generate Clip、Generate Selection、Simplify 与 rebase checkbox 仍只使用 primary/current Clip。
+
+MotionMaker 的 `generation_range` 是 Generator 最近一次生成状态的诊断值，不是 per-Clip ownership ledger，也可能指向另一条较晚生成的 Clip。Root Motion Extract 仍严格要求当前 Clip output 每一帧都有 Visualization tx/ty/tz/ry key 且世界矩阵有限；这些具体 keys 通过后，`generation_range` 不覆盖当前 Clip只产生 warning，不能覆盖或否定具体动画证据。
+
 Stock MotionMaker 与 Extended controls 之间的垂直 splitter 使用 `QSplitter.saveState()` 保存到 `QSettings("MotionMakerExtended", "EditorLayout")` 的 `mainVerticalSplitterState`。构造窗口时在连接拖动信号前恢复，`splitterMoved` 时立即写入；缺失、空白或无法由 Qt 恢复的旧值会退回原有 `[560, 260]` 默认布局。该设置只属于本机 UI，不写场景，也不调用 Maya 命令或进入 Undo。
+
+`ui_style.py` 集中维护 action button 的低饱和 semantic colors 与 normal／hover／pressed／disabled 状态。CLIPS 使用 muted blue，Add 为稍亮的 primary；Generate 使用 teal 主次；Clipboard 的 Copy/Paste 分别使用暗 ochre／muted green，并为 Smart 操作提供更高明度；Extract/Bake 使用 muted blue-violet；删除／清 key 共用 grey-red。样式不设置 padding、字体、尺寸或布局。Simplify、Export、Timeline、Duration、dropdown、trail checkbox、Maintenance 与 MODE 保持 Maya neutral/default 外观。CLIPS 与 GENERATE 行各自在 destructive button 前使用 expanding stretch，使 Delete／Clear 随窗口宽度贴右。
 
 可能污染 Undo 的原生只读查询使用局部保护；visibility 相同则不重复写入。不可跨 UI 事件循环、用户创作或事务关闭 Undo。关闭工具时同步解绑场景回调和定时器。
 
