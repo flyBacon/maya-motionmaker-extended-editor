@@ -89,7 +89,7 @@ Source/Path 的 key 归属由节点身份和 Clip 时间范围判断，不能追
 
 ## 表格与 Undo 生命周期
 
-表格排序状态只属于窗口：`timeline / name_asc / name_desc`。默认 Start 升序；点击 Name 依次为名字升序、降序、时间顺序。同名始终以 Start 升序为次级排序。整行及绑定控件一起移动；按 record 保留选择和状态，排序保护避免触发 Maya selection 或 workspace 写入，刷新保留排序模式。
+表格排序状态只属于窗口：`timeline / name_asc / name_desc`。默认 Start 升序；点击 Name 依次为名字升序、降序、时间顺序。同名始终以 Start 升序为次级排序。整行及绑定控件一起移动；按 record 保留选择和状态，排序保护避免触发 Maya selection 或 workspace 写入，刷新保留排序模式。刷新前另外记录 viewport 顶部的 `record_id` 与其相对顶部的像素偏移，rebuild 后按同一逻辑 record 恢复；若该 record 已删除，则优先使用原可见顺序中的下一条 surviving record。这样排序、Duplicate、Delete 与普通状态刷新不会把长表格跳回顶部，也不会用 `scrollTo(primary)` 改变用户正在看的区域。
 
 表格的 Authoring selection 与 Export checkbox 是两套独立状态。Export checkbox 继续保存到 scene metadata 并只供 Game Exporter 使用；Authoring selection 仅保存在 `ClipManagerWidget` 的 `record_id` 集合中，关闭或换 scene 即丢弃。普通点击、Cmd/Ctrl toggle、Shift 连选沿用 Qt ExtendedSelection；跨 Character 点击会先清空旧集合。最后明确点击且仍被选中的 record 是 primary，继续驱动 Path、playback、Time Slider、Clipboard 与 Generate；其它选中 record 只参与明确支持的批操作。delegate 用强蓝显示 primary、较弱蓝显示 secondary，排序和 refresh 只重新投影这些 record identities。
 
@@ -132,17 +132,29 @@ if cmds.workspaceControlState(name, exists=True):
 
 ## Duplicate Clip
 
-主表格按钮为 `Add Clip / Duration / Duplicate / Delete`。`clip_duplicate.py` 只复制当前 record 的 Generator、Action、duration，调用与 Add 相同的 Character reserved first-fit 分配器；通常接在后方，有足够空隙时也会复用空隙。新 record 使用独立 UUID 和唯一 `_Copy` 名称，不改变 Duration 默认值。
+主表格按钮为 `Add Clip / Duration / Duplicate Clip / Mirror Path / Delete Clip`。`clip_duplicate.py` 复制当前 record 的 Generator、Action、duration，调用与 Add 相同的 Character reserved first-fit 分配器；通常接在后方，有足够空隙时也会复用空隙。新 record 使用独立 UUID 和唯一 `_Copy` 名称，不改变 Duration 默认值。
 
 只读取当前连接 Path transform/shape 上直接相连的时间 animCurve，包含已有动画的 non-keyable 通道；沿用既有通道与复杂连接检查。只复制源 Pre–Post 中的实际 keys；目标范围有任何 Path keys，或共用 Path 的 managed 归属重叠时，明确拒绝，不提供 Force。空源区段不制造 keys。
 
-复制使用原生 copyKey/pasteKey 的 API clipboard，不占用普通动画 clipboard。粘贴按请求区间起点对齐；原生 paste 若把复制端点切线变 fixed，只恢复其原始类型，不处理自动插值、guard keys 或重采样。检查复制 key 数据，失败时回滚并核对快照。
+Path 复制使用原生 copyKey/pasteKey 的 API clipboard，不占用普通动画 clipboard。粘贴按请求区间起点对齐；原生 paste 若把复制端点切线变 fixed，只恢复其原始类型，不处理自动插值、guard keys 或重采样。检查复制 key 数据，失败时回滚并核对快照。
 
 weighted animCurve 会按新区间之外的邻接关系重算首个实际 copied key 的 `inWeight` 与末个实际 copied key 的 `outWeight`。这两个 tangent side 朝向 Duplicate 不拥有的区间外侧，不作为 hard invariant；若只有一个 copied key，则两侧 weight 都在 ownership 外。首 key 的 `outWeight`、末 key 的 `inWeight`、所有 interior weights，以及 key count/time/value、切线类型、fixed angles、locks、breakdown、全曲线 weighted/infinity/UUID、原区间外 keys 仍严格验证。此规则只属于 Duplicate verifier，不放宽 Timeline relocation 或通用曲线比较。
 
 若上述严格检查仍失败，UI 保留具体 animCurve/channel 名称，并用中英文提示检查目标区间之前的 Path key。相邻 key 的非 Step tangent 可能改变 Maya 粘贴边界的 tangent/weight；工具只解释处理建议，不自动修改 key，也不放宽 verifier。
 
-Source joints、Visualization、Guide、canonical、Jump、Prep、exporter mapping、trails 都不复制。成功后刷新并选中新 record；普通选择逻辑对时间／视图／现有 trail 的调整也包含在同一个命名 Undo chunk。Undo/Redo 覆盖新 record 和 Path keys；新的 Clip 等待用户自行 Generate/Extract/Bake。
+Path 验证成功后，Duplicate 还会通过 `pose_keys.copy_poses(..., current_time=source.start)` 与 `smart_paste(..., current_time=duplicate.start)` 复用 Clipboard 行的 authoritative Smart Copy／Smart Paste 服务。复制范围恰为 source Pre–Start inclusive，并以 Back anchor 放到 duplicate Pre–Start；30 fps 为 31 poses。MotionMaker 原生 paste 不采用显式 `sf/ef` target，只按 Maya currentTime 对齐，所以共享 paste service 在其命名 Undo chunk 内临时设置 destination Start，并在返回前恢复用户 currentTime。Batch 每轮严格按 source_i copy 后立刻 paste 到 duplicate_i，不跨 iteration 暂存 mutable native clipboard。
+
+除上述 Pre–Start pose history 外，Clip output 的 source joints、Visualization、Guide、canonical、Jump、Prep、exporter mapping、trails 都不复制。成功后刷新并选中新 record；普通选择逻辑对时间／视图／现有 trail 的调整也包含在同一个命名 Undo chunk。Undo/Redo 覆盖新 record、Path keys 与 pose history；新的 Clip 等待用户自行 Generate/Extract/Bake。
+
+## Delete Clip 轻量清理
+
+主表格的 Delete Clip 由 `clip_delete.delete_clip()` 作为单条 authoritative service 执行。它是 condition-aware 的 orchestration，不复刻各 subsystem 的业务逻辑：始终调用现有 `pose_keys.delete_clip_keys()` 清理 source Character reserved Pre–Post keys，再清理当前 Path transform／shape 上同一范围的 direct animCurve keys；随后删除 Clip record。
+
+Extract 状态以 holistic Guide metadata 中是否存在该 `record_id` 的 segment 为持久化依据。没有 segment 时，Delete 完全不进入 Guide 或 canonical 路径；存在 segment 时调用既有 `root_guide.delete_for_record()`。Bake 状态以 canonical root 的 prepared-range metadata entry 为持久化依据；只有命中该 entry 时才枚举这一套 canonical hierarchy，并调用 canonical range helper 清除 Start–End baked keys 与 entry。未 Extract／未 Bake 的日常 Delete 因此不会扫描 Guide curves、56-joint canonical rig 或运行 Bake/Timeline 的 topology、world-pose、curve-fidelity validators。
+
+Path cleanup 只检查 reserved range 外 key 的 time/value 保持不变，并确认目标范围已为空；Maya 因删除 weighted／非 Step 邻接区段而自然重算的 outward tangent metadata 不属于 hard invariant。服务不删除 Character、Generator、Path Locator、holistic Guide、canonical rig／joint hierarchy。Visualization 没有可靠 per-Clip persisted state 与独立的便宜 cleanup service；Action Window／tag ownership 可能歧义，因此这两类不在 Delete 中进行 scene-wide inference。Exporter mapping 延续既有 tombstone policy，之后由 Sync Selected 清理。
+
+single Delete 将上述调用和 metadata 删除包在一个命名 Undo 中；任一步失败都撤回同一 chunk。batch 逐条调用同一个 single service，由外层 batch transaction 提供一个 Undo 与整批 rollback。Timeline Manager preview Delete 仍沿用自身 Apply policy。
 
 ## Path Mirror
 

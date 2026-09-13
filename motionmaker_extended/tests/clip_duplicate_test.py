@@ -3,6 +3,7 @@ from PySide6 import QtWidgets
 app = QtWidgets.QApplication([])
 from timeline_fixture import *
 from motionmaker_extended.clip_duplicate import duplicate_clip, CHUNK
+from motionmaker_extended import pose_keys
 
 # Transform/shape channels, including non-keyable animation and outside keys.
 shape = (cmds.listRelatives(p, shapes=True, fullPath=True) or [])[0]
@@ -18,7 +19,12 @@ source = m.get(ids[1]); source_data = deepcopy(vars(source))
 expected_range = m.next_available_range(g, length=12)
 path_curves = tr._curves(p) | tr._curves(shape)
 before_path = {c: tr.curve_snapshot(c) for c in path_curves}
-protected = {c: tr.curve_snapshot(c) for c in all_curves if c not in path_curves}
+joint_curves = {curve for joint in joints for curve in tr._curves(joint)}
+before_joints = {curve: tr.curve_snapshot(curve) for curve in joint_curves}
+protected = {
+    c: tr.curve_snapshot(c)
+    for c in all_curves if c not in path_curves and c not in joint_curves
+}
 metadata = {plug: cmds.getAttr(plug) for plug in raw_metadata}
 node_ids = set(cmds.ls(uuid=True))
 cmds.undoInfo(state=True); cmds.flushUndo()
@@ -39,12 +45,24 @@ for curve, before in before_path.items():
     expected['keys'].sort(key=lambda k:k[0])
     assert tr._equivalent(tr.curve_snapshot(curve),expected),curve
 assert all(tr._equivalent(tr.curve_snapshot(c),s) for c,s in protected.items())
+history = m.timing(new)
+assert history.reserved_start == new.start_frame - cm.context_frames()
+assert any(
+    cmds.keyframe(
+        plug,
+        query=True,
+        time=(history.reserved_start, new.start_frame),
+        keyframeCount=True,
+    ) == int(cm.context_frames()) + 1
+    for plug in pose_keys.character_joint_plugs(c)
+)
 assert all(cmds.getAttr(plug)==value for plug,value in metadata.items() if plug != m.metadata_node+'.'+cm.DATA_ATTR)
 assert cmds.undoInfo(query=True,undoName=True)==CHUNK
 cmds.undo(); m.load()
 assert len(m.records)==3
 assert all(cmds.getAttr(plug)==value for plug,value in metadata.items())
 assert all(tr._equivalent(tr.curve_snapshot(c),s) for c,s in before_path.items())
+assert all(tr._equivalent(tr.curve_snapshot(c),s) for c,s in before_joints.items())
 cmds.redo(); m.load(); assert m.get(new.record_id).name=='B_Copy'
 cmds.undo(); m.load()
 

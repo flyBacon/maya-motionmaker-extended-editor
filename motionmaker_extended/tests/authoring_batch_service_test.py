@@ -6,7 +6,7 @@ app = QtWidgets.QApplication([])
 
 from timeline_fixture import *
 from motionmaker_extended import authoring_batch as batch
-from motionmaker_extended import clip_duplicate, path_authoring, pose_keys
+from motionmaker_extended import clip_delete, clip_duplicate, path_authoring, pose_keys
 from motionmaker_extended.clip_ui import ClipManagerWidget
 
 
@@ -298,8 +298,7 @@ guide_metadata_before = cmds.getAttr(guide + "." + rg.GUIDE_METADATA_ATTR)
 
 
 def delete_one(record):
-    rg.delete_for_record(record)
-    return m.delete(record.record_id)
+    return clip_delete.delete_clip(m, record)
 
 
 # A failure after deleting the first record restores records and Guide data.

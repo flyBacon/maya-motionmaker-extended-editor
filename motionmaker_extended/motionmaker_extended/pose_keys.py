@@ -257,8 +257,14 @@ def smart_copy_plan(
     )
 
 
-def copy_poses(manager: clip_manager.ClipManager, record_or_id) -> ClipboardMetadata:
-    plan = smart_copy_plan(manager, record_or_id)
+def copy_poses(
+    manager: clip_manager.ClipManager,
+    record_or_id,
+    current_time: float | None = None,
+) -> ClipboardMetadata:
+    """Run Smart Copy at an explicit anchor or the current Maya frame."""
+
+    plan = smart_copy_plan(manager, record_or_id, current_time=current_time)
     if not plan.enabled or plan.start is None or plan.end is None:
         raise PoseKeysError(plan.detail)
     return _copy_range(manager, record_or_id, plan.start, plan.end)
@@ -318,8 +324,17 @@ def smart_paste_plan(
     )
 
 
-def smart_paste(manager, record_or_id, placement=PLACEMENT_ALL_ON_PATH):
-    plan = smart_paste_plan(manager, record_or_id)
+def smart_paste(
+    manager,
+    record_or_id,
+    placement=PLACEMENT_ALL_ON_PATH,
+    current_time: float | None = None,
+):
+    """Run Smart Paste at an explicit Back anchor or the current Maya frame."""
+
+    plan = smart_paste_plan(
+        manager, record_or_id, current_time=current_time
+    )
     return _execute_paste(manager, record_or_id, plan, placement)
 
 
@@ -515,9 +530,19 @@ def _execute_paste(manager, record_or_id, plan: PastePlan, placement: str):
     record = manager.get(record_or_id) if isinstance(record_or_id, str) else record_or_id
     resolved = manager.resolve(record)
     chunk_name = "MotionMaker Extended Paste Clip Poses"
+    previous_time = float(cmds.currentTime(query=True))
     cmds.undoInfo(openChunk=True, chunkName=chunk_name)
     chunk_open = True
     try:
+        if (
+            plan.current_time is not None
+            and abs(previous_time - float(plan.current_time)) > TIME_TOLERANCE
+        ):
+            # MotionMaker accepts sf/ef on paste but ignores them; the shipped
+            # implementation anchors Back placement at Maya currentTime.
+            # Keep this native requirement inside the shared service so UI and
+            # non-UI callers use the same copy/paste semantics.
+            cmds.currentTime(float(plan.current_time), edit=True)
         cmds.motionMaker(resolved.generator, clip=native_paste_mode(placement))
     except Exception:
         cmds.undoInfo(closeChunk=True)
@@ -525,6 +550,11 @@ def _execute_paste(manager, record_or_id, plan: PastePlan, placement: str):
         _undo_named_chunk(chunk_name)
         raise
     finally:
+        try:
+            if abs(float(cmds.currentTime(query=True)) - previous_time) > TIME_TOLERANCE:
+                cmds.currentTime(previous_time, edit=True)
+        except Exception:
+            pass
         if chunk_open:
             cmds.undoInfo(closeChunk=True)
     return plan

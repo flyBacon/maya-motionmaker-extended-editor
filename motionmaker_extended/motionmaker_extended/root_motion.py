@@ -1927,6 +1927,151 @@ def _remove_prepared_record_keys(
             cmds.cutKey(node, attribute=list(BAKED_CHANNELS), time=(start, end), clear=True)
 
 
+def prepared_root_for_record(
+    manager: clip_manager.ClipManager, record_or_id
+) -> str:
+    """Return the canonical root with this Clip's persisted prepared entry.
+
+    Query only nodes carrying the prepared-range metadata attribute. This is a
+    cheap state lookup; it deliberately avoids walking every scene joint or the
+    canonical 56-joint hierarchy for an Extracted-but-unbaked Clip.
+    """
+
+    record = (
+        manager.get(record_or_id)
+        if isinstance(record_or_id, str)
+        else record_or_id
+    )
+    resolved = manager.resolve(record)
+    character_identity = character_export.character_identity(resolved.character)
+    candidates = cmds.ls(
+        "::*." + EXPORT_PREPARED_RANGES_ATTR,
+        objectsOnly=True,
+        long=True,
+    ) or []
+    matches = []
+    for root in candidates:
+        if _is_temporary_export_root(root):
+            continue
+        if not cmds.attributeQuery(EXPORT_MARKER_ATTR, node=root, exists=True):
+            continue
+        if not bool(cmds.getAttr(root + "." + EXPORT_MARKER_ATTR)):
+            continue
+        if not cmds.attributeQuery(EXPORT_CHARACTER_UUID_ATTR, node=root, exists=True):
+            continue
+        owner = str(cmds.getAttr(root + "." + EXPORT_CHARACTER_UUID_ATTR) or "")
+        if owner != character_identity:
+            continue
+        if any(
+            entry.get("record_id") == record.record_id
+            for entry in _prepared_entries(root)
+        ):
+            matches.append(root)
+    if len(matches) > 1:
+        raise RootMotionError("Multiple canonical prepared owners: " + record.name)
+    return matches[0] if matches else ""
+
+
+def delete_prepared_for_record(
+    manager: clip_manager.ClipManager,
+    record_or_id,
+    export_root: str = "",
+) -> bool:
+    """Remove one Clip's canonical keys/entry while preserving the shared rig."""
+
+    record = (
+        manager.get(record_or_id)
+        if isinstance(record_or_id, str)
+        else record_or_id
+    )
+    resolved = manager.resolve(record)
+    root = str(export_root or prepared_root_for_record(manager, record))
+    if not root:
+        return False
+    if not cmds.objExists(root):
+        raise RootMotionError("Canonical export root is missing: " + root)
+    expected_character = character_export.character_identity(resolved.character)
+    actual_character = (
+        str(cmds.getAttr(root + "." + EXPORT_CHARACTER_UUID_ATTR) or "")
+        if cmds.attributeQuery(EXPORT_CHARACTER_UUID_ATTR, node=root, exists=True)
+        else ""
+    )
+    if actual_character != expected_character:
+        raise RootMotionError("Canonical export root belongs to another Character.")
+    schema = (
+        int(cmds.getAttr(root + "." + EXPORT_SCHEMA_ATTR))
+        if cmds.attributeQuery(EXPORT_SCHEMA_ATTR, node=root, exists=True)
+        else 0
+    )
+    if schema < 2:
+        raise RootMotionError(
+            "Legacy canonical rig needs current prepared ownership metadata: " + root
+        )
+    entries = _prepared_entries(root)
+    matches = [entry for entry in entries if entry.get("record_id") == record.record_id]
+    if len(matches) > 1:
+        raise RootMotionError("Duplicate prepared ranges: " + record.name)
+    if not matches:
+        return False
+    entry = matches[0]
+    try:
+        stored_range = (float(entry["start"]), float(entry["end"]))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RootMotionError("Invalid prepared range metadata: " + record.name) from exc
+    if stored_range != (float(record.start_frame), float(record.end_frame)):
+        raise RootMotionError(
+            "Stored canonical range differs from Clip: " + record.name
+        )
+    for field, value in (
+        ("generator_uuid", record.generator_uuid),
+        ("action_style_uuid", record.action_style_uuid),
+    ):
+        if field in entry and str(entry[field]) != str(value):
+            raise RootMotionError(
+                "Stored canonical source identity differs from Clip: " + record.name
+            )
+
+    # The persisted prepared entry is the authoritative per-Clip Bake owner.
+    # Enumerate this one canonical hierarchy only when that entry exists; the
+    # delete path deliberately does not run the full production-topology or
+    # world-pose validators used by Bake/Timeline relocation.
+    joint_map = _export_joint_map_by_relative_key(root)
+    _remove_prepared_record_keys(root, joint_map, entries, record.record_id)
+    remaining = [
+        item for item in entries if item.get("record_id") != record.record_id
+    ]
+    _set_prepared_entries(root, remaining)
+
+    if (
+        cmds.attributeQuery(EXPORT_RECORD_ATTR, node=root, exists=True)
+        and str(cmds.getAttr(root + "." + EXPORT_RECORD_ATTR) or "")
+        == record.record_id
+    ):
+        summary = max(
+            remaining,
+            key=lambda item: float(item.get("start", float("-inf"))),
+            default={},
+        )
+        for attr, field in (
+            (EXPORT_RECORD_ATTR, "record_id"),
+            (EXPORT_GENERATOR_UUID_ATTR, "generator_uuid"),
+            (EXPORT_VISUALIZATION_UUID_ATTR, "visualization_uuid"),
+        ):
+            if cmds.attributeQuery(attr, node=root, exists=True):
+                cmds.setAttr(
+                    root + "." + attr,
+                    str(summary.get(field, "")),
+                    type="string",
+                )
+        for attr, field in (
+            (EXPORT_START_ATTR, "start"),
+            (EXPORT_END_ATTR, "end"),
+        ):
+            if cmds.attributeQuery(attr, node=root, exists=True):
+                cmds.setAttr(root + "." + attr, float(summary.get(field, 0.0)))
+    return True
+
+
 def _export_joint_map_by_relative_key(export_root: str) -> dict[tuple[str, ...], str]:
     result = {}
     for child in cmds.listRelatives(export_root, children=True, fullPath=True, type="joint") or []:

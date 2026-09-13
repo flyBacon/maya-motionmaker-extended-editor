@@ -12,6 +12,7 @@ from shiboken6 import isValid
 
 from . import (
     authoring_batch,
+    clip_delete,
     clip_manager,
     clip_duplicate,
     clip_highlight,
@@ -204,6 +205,7 @@ class ClipManagerWidget(QtWidgets.QWidget):
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
+        self.table.setVerticalScrollMode(QtWidgets.QAbstractItemView.ScrollPerPixel)
         self.table.setItemDelegate(_AuthoringSelectionDelegate(self.table))
         # QTableWidget's default EditKeyPressed trigger lets W/E/R/S begin an
         # editor on the current Name/Start/End item. Authoring hotkeys must go
@@ -263,7 +265,10 @@ class ClipManagerWidget(QtWidgets.QWidget):
         self.timeline_button = QtWidgets.QPushButton("Manage Timeline…")
         self.timeline_button.clicked.connect(self.manage_timeline)
         self.duplicate_button = QtWidgets.QPushButton("Duplicate Clip")
-        self.duplicate_button.setToolTip("Duplicate this Clip and its Path keys; generated animation is not copied.")
+        self.duplicate_button.setToolTip(
+            "Duplicate Clip metadata, Path keys and Pre–Start pose history. "
+            "Generated output, Root Motion and export data are not copied."
+        )
         self.duplicate_button.setEnabled(False)
         self.mirror_path_button = QtWidgets.QPushButton("Mirror Path")
         self.mirror_path_button.setToolTip(
@@ -280,6 +285,10 @@ class ClipManagerWidget(QtWidgets.QWidget):
         )
         self.mirror_axis_combo.setEnabled(False)
         self.delete_button = QtWidgets.QPushButton("Delete Clip")
+        self.delete_button.setToolTip(
+            "Remove the Clip record and its managed animation ranges while "
+            "preserving shared rigs, Paths and Character hierarchy."
+        )
         self.extract_root_button = QtWidgets.QPushButton("Extract Root Motion")
         self.extract_root_button.setToolTip(
             "Create/update this Clip's persistent editable Root Motion Guide. "
@@ -647,6 +656,7 @@ class ClipManagerWidget(QtWidgets.QWidget):
     def refresh(self):
         if self._shutdown:
             return
+        viewport_anchor = self._capture_table_viewport()
         selected_ids = set(self._authoring_selected_ids)
         primary_id = self._primary_record_id
         self._workspace_mode.refresh()
@@ -712,9 +722,81 @@ class ClipManagerWidget(QtWidgets.QWidget):
             self.rebuild_reference_action.setEnabled(bool(self._current_character()))
             self._refresh_pose_keys_ui()
             self._refresh_batch_action_buttons()
+            self._restore_table_viewport(viewport_anchor)
         finally:
             self._refreshing = False
         self._update_clip_highlight()
+
+    def _capture_table_viewport(self):
+        """Remember the top logical record and its pixel offset before rebuild."""
+
+        row_ids = tuple(
+            self._record_id_for_row(row) for row in range(self.table.rowCount())
+        )
+        top_row = self.table.rowAt(0)
+        if top_row < 0 and row_ids:
+            top_row = 0
+        record_id = (
+            self._record_id_for_row(top_row)
+            if 0 <= top_row < len(row_ids)
+            else ""
+        )
+        offset = 0
+        if record_id:
+            index = self.table.model().index(top_row, self.COL_NAME)
+            offset = self.table.visualRect(index).top()
+        return {
+            "record_id": record_id,
+            "offset": int(offset),
+            "row_ids": row_ids,
+            "scroll": int(self.table.verticalScrollBar().value()),
+        }
+
+    def _restore_table_viewport(self, anchor):
+        """Restore the same record/pixel position, or its nearest survivor."""
+
+        if not anchor or self.table.rowCount() == 0:
+            return
+        live_rows = {
+            self._record_id_for_row(row): row for row in range(self.table.rowCount())
+        }
+        record_id = anchor.get("record_id", "")
+        if record_id not in live_rows:
+            old_ids = tuple(anchor.get("row_ids", ()))
+            try:
+                old_index = old_ids.index(record_id)
+            except ValueError:
+                old_index = -1
+            candidates = []
+            if old_index >= 0:
+                for distance in range(1, len(old_ids) + 1):
+                    # Prefer the following row so deleting the top visible Clip
+                    # leaves the next timeline/name item at the same location.
+                    for index in (old_index + distance, old_index - distance):
+                        if 0 <= index < len(old_ids):
+                            candidates.append(old_ids[index])
+            record_id = next(
+                (candidate for candidate in candidates if candidate in live_rows),
+                "",
+            )
+        if not record_id:
+            bar = self.table.verticalScrollBar()
+            bar.setValue(min(int(anchor.get("scroll", 0)), bar.maximum()))
+            return
+        index = self.table.model().index(live_rows[record_id], self.COL_NAME)
+        self.table.doItemsLayout()
+        self.table.scrollTo(index, QtWidgets.QAbstractItemView.PositionAtTop)
+        current_top = self.table.visualRect(index).top()
+        bar = self.table.verticalScrollBar()
+        bar.setValue(
+            max(
+                bar.minimum(),
+                min(
+                    bar.maximum(),
+                    bar.value() + current_top - int(anchor.get("offset", 0)),
+                ),
+            )
+        )
 
     def _update_clip_highlight(self):
         record = self.selected_record()
@@ -1255,9 +1337,13 @@ class ClipManagerWidget(QtWidgets.QWidget):
         if len(records) > 5:
             names += f", … ({len(records)} total)"
         question = (
-            f'Delete Clip "{records[0].name}"?\n\nGenerated joint keys are not deleted.'
+            f'Delete Clip "{records[0].name}" and clean its associated '
+            "animation, Path and Root Motion data?"
             if len(records) == 1
-            else f"Delete selected Clip(s)?\n\n{names}\n\nGenerated joint keys are not deleted."
+            else (
+                f"Delete selected Clip(s) and clean their associated animation, "
+                f"Path and Root Motion data?\n\n{names}"
+            )
         )
         answer = QtWidgets.QMessageBox.question(
             self,
@@ -1271,14 +1357,17 @@ class ClipManagerWidget(QtWidgets.QWidget):
         try:
             self._require_same_character_batch(records)
             if len(records) == 1:
-                self._delete_one_clip(records[0])
+                results = [self._delete_one_clip(records[0])]
             else:
-                self._run_authoring_records(
+                results = self._run_authoring_records(
                     "Delete Clip",
                     "MotionMaker Extended Delete Clips",
                     records,
                     self._delete_one_clip,
                 )
+            for result in results:
+                for warning in result.warnings:
+                    cmds.warning("MotionMaker Extended Delete Clip: " + warning)
             self._authoring_selected_ids.clear()
             self._primary_record_id = ""
             self._selection_anchor_id = ""
@@ -1291,10 +1380,7 @@ class ClipManagerWidget(QtWidgets.QWidget):
     def _delete_one_clip(self, record):
         """The original single-Clip delete path, shared by single and batch UI."""
 
-        guide = root_guide.guide_for_record(record)
-        if guide:
-            root_guide.delete_for_record(record)
-        return self.manager.delete(record.record_id)
+        return clip_delete.delete_clip(self.manager, record)
 
     def _create_batch_progress_dialog(self, operation_name, total):
         dialog = QtWidgets.QProgressDialog(self)
@@ -2133,6 +2219,7 @@ class ClipManagerWidget(QtWidgets.QWidget):
         if self._refreshing:
             return
         if section == self.COL_NAME:
+            viewport_anchor = self._capture_table_viewport()
             states = ("timeline", "name_asc", "name_desc")
             self._table_sort = states[(states.index(self._table_sort)+1) % len(states)]
             selected_ids = set(self._authoring_selected_ids)
@@ -2145,6 +2232,7 @@ class ClipManagerWidget(QtWidgets.QWidget):
                 self.table.sortItems(self.COL_NAME, QtCore.Qt.AscendingOrder)
                 self._update_sort_indicator()
                 self._restore_authoring_selection(selected_ids, primary_id)
+                self._restore_table_viewport(viewport_anchor)
             finally:
                 self._refreshing = False
             return

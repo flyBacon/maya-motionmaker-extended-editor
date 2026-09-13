@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
+from contextvars import ContextVar
 
 import maya.cmds as cmds
 
@@ -11,6 +12,15 @@ from . import clip_manager
 
 class AuthoringBatchError(clip_manager.ClipManagerError):
     pass
+
+
+_ACTIVE = ContextVar("motionmaker_extended_authoring_batch_active", default=False)
+
+
+def active_transaction() -> bool:
+    """Whether an outer authoring batch currently owns rollback."""
+
+    return bool(_ACTIVE.get())
 
 
 def run_atomic(
@@ -26,6 +36,7 @@ def run_atomic(
     if not cmds.undoInfo(query=True, state=True):
         raise AuthoringBatchError("Batch authoring requires Maya Undo to be enabled.")
 
+    active_token = _ACTIVE.set(True)
     chunk_open = False
     wrote = False
     try:
@@ -58,6 +69,7 @@ def run_atomic(
     finally:
         if chunk_open:
             cmds.undoInfo(closeChunk=True)
+        _ACTIVE.reset(active_token)
 
 
 def run_records(

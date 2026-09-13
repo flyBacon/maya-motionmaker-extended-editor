@@ -39,6 +39,15 @@ class PathMirrorResult:
     key_count: int
 
 
+@dataclass(frozen=True)
+class PathClearResult:
+    path: str
+    start: float
+    end: float
+    curve_count: int
+    removed_key_count: int
+
+
 def mirror_clip_path(manager, record_or_id, axis="Z") -> PathMirrorResult:
     """Mirror current Clip Path keys in-place with one native Undo chunk.
 
@@ -59,7 +68,7 @@ def mirror_clip_path(manager, record_or_id, axis="Z") -> PathMirrorResult:
         raise PathMirrorError(f'Clip "{record.name}" has no connected Path Locator.')
     path = motion_trails.require_path(path)
     timing = manager.timing(record)
-    _assert_mirror_range_ownership(manager, record, path, timing)
+    _assert_path_range_ownership(manager, record, path, timing)
 
     translation = "translateX" if axis == "Z" else "translateZ"
     targets = [(path, translation)]
@@ -149,7 +158,79 @@ def mirror_clip_path(manager, record_or_id, axis="Z") -> PathMirrorResult:
     )
 
 
-def _assert_mirror_range_ownership(manager, record, path, timing):
+def clear_clip_path_keys(manager, record_or_id) -> PathClearResult:
+    """Clear direct Path keys in one Clip context without tangent fidelity checks.
+
+    The caller owns the Undo transaction. This helper validates only the data
+    Delete owns: target keys disappear, while outside key times and values stay
+    in place. Maya may legitimately recalculate outward tangent metadata after
+    the interval is removed.
+    """
+
+    record = (
+        manager.get(record_or_id)
+        if isinstance(record_or_id, str)
+        else record_or_id
+    )
+    resolved = manager.resolve(record)
+    path = clip_manager.path_for_generator(resolved.generator)
+    if not path:
+        raise PathMirrorError(f'Clip "{record.name}" has no connected Path Locator.')
+    path = motion_trails.require_path(path)
+    timing = manager.timing(record)
+    _assert_path_range_ownership(manager, record, path, timing)
+
+    from .timeline_relocation import _curves
+
+    curves = set()
+    for node in [
+        path,
+        *(cmds.listRelatives(path, shapes=True, fullPath=True) or []),
+    ]:
+        curves.update(_curves(node))
+    outside = {}
+    removed = 0
+    for curve in sorted(curves):
+        times = cmds.keyframe(curve, query=True, timeChange=True) or []
+        values = cmds.keyframe(curve, query=True, valueChange=True) or []
+        outside[curve] = tuple(
+            (float(time), float(value))
+            for time, value in zip(times, values)
+            if not timing.reserved_start <= float(time) <= timing.reserved_end
+        )
+        removed += sum(
+            timing.reserved_start <= float(time) <= timing.reserved_end
+            for time in times
+        )
+
+    for curve in sorted(curves):
+        cmds.cutKey(
+            curve,
+            time=(timing.reserved_start, timing.reserved_end),
+            clear=True,
+        )
+
+    for curve, expected in outside.items():
+        times = cmds.keyframe(curve, query=True, timeChange=True) or []
+        values = cmds.keyframe(curve, query=True, valueChange=True) or []
+        actual = tuple((float(time), float(value)) for time, value in zip(times, values))
+        if len(actual) != len(expected) or any(
+            not math.isclose(old_time, new_time, abs_tol=1.0e-7, rel_tol=1.0e-10)
+            or not math.isclose(old_value, new_value, abs_tol=1.0e-7, rel_tol=1.0e-10)
+            for (old_time, old_value), (new_time, new_value) in zip(expected, actual)
+        ):
+            raise PathMirrorError("Path key cleanup changed keys outside Clip range: " + curve)
+
+    return PathClearResult(
+        path=path,
+        start=timing.reserved_start,
+        end=timing.reserved_end,
+        curve_count=len(curves),
+        removed_key_count=int(removed),
+    )
+
+
+def _assert_path_range_ownership(manager, record, path, timing):
     target_uuid = clip_manager.node_uuid(path)
     for other in manager.records:
         if other.record_id == record.record_id:

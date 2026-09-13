@@ -4,7 +4,7 @@ import math
 
 import maya.cmds as cmds
 
-from . import clip_manager as cm
+from . import authoring_batch, clip_manager as cm, pose_keys
 from .timeline_relocation import _curves, curve_snapshot, _equivalent
 
 CHUNK = 'MotionMaker Extended Duplicate Clip'
@@ -148,10 +148,27 @@ def duplicate_clip(manager, record_id, on_created=None, target_range=None, targe
                     expected, curve_snapshot(curve),
                     keys[0][0] + delta, keys[-1][0] + delta):
                 raise _path_copy_verification_error(curve)
+        # Exactly the same native Smart Copy -> Back/All-on-Path Smart Paste
+        # route as the Clipboard row. Explicit anchors avoid changing the
+        # user's visible current frame and keep each batch iteration's mutable
+        # MotionMaker clipboard copy immediately adjacent to its paste.
+        pose_keys.copy_poses(
+            manager, source, current_time=source.start_frame
+        )
+        pose_keys.smart_paste(
+            manager,
+            record,
+            placement=pose_keys.PLACEMENT_ALL_ON_PATH,
+            current_time=record.start_frame,
+        )
         if on_created:
             on_created(record)
     except Exception as error:
         cmds.undoInfo(closeChunk=True)
+        if authoring_batch.active_transaction():
+            # The outer batch owns rollback of all completed and current
+            # iterations. Undoing this nested chunk would split the batch.
+            raise
         if wrote:
             if cmds.undoInfo(query=True, undoName=True) != CHUNK:
                 raise cm.ClipManagerError('Duplicate rollback blocked: Undo queue changed.') from error
