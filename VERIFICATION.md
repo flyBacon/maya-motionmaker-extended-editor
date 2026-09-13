@@ -46,13 +46,14 @@ Maya standalone 无可用的原生 workspaceControl 指针，因此 offscreen su
 
 ## Clip 高亮与 Duplicate
 
-2026-09-11：Time Slider highlight / Duplicate 初版完整 mayapy 回归 **53/53 通过**（原有 51 项加 2 项）。随后加入 weighted boundary ownership 修复与专项测试，完整回归 **54/54 通过**。新增 splitter 状态测试及 Duplicate 双语建议后，完整回归 **55/55 通过**。Smart Copy Start inclusive 边界与 Path Mirror 完成后，完整回归 **56/56 通过**。2026-09-12 semantic button styling 加入后再次运行完整回归，仍为 **56/56 通过**；Authoring 多选与 batch transaction 加入后为 **58/58 通过**。batch context 修复加入 generation-range 诊断专项后为 **59/59 通过**。Duplicate Pre–Start pose history、condition-aware Delete cleanup 与 table viewport stability 加入后，最终完整回归 **62/62 通过**。
+2026-09-11：Time Slider highlight / Duplicate 初版完整 mayapy 回归 **53/53 通过**（原有 51 项加 2 项）。随后加入 weighted boundary ownership 修复与专项测试，完整回归 **54/54 通过**。新增 splitter 状态测试及 Duplicate 双语建议后，完整回归 **55/55 通过**。Smart Copy Start inclusive 边界与 Path Mirror 完成后，完整回归 **56/56 通过**。2026-09-12 semantic button styling 加入后再次运行完整回归，仍为 **56/56 通过**；Authoring 多选与 batch transaction 加入后为 **58/58 通过**。batch context 修复加入 generation-range 诊断专项后为 **59/59 通过**。Duplicate Pre–Start pose history、condition-aware Delete cleanup 与 table viewport stability 加入后为 **62/62 通过**。Duplicate destination managed-boundary Auto→Fixed preservation 加入后，完整回归 **63/63 通过**。
 
 相关独立回归脚本：
 
 - `clip_highlight_test.py`：真实 MTimeSliderDrawPrimitive 的 Start/End、真实 Maya selection/playback 状态、UI Clip 切换及 ANIMATION/ROOT MOTION 模式切换、Generate Selection 参数、无 Undo 污染、无选择／场景切换／关闭清理。批处理不允许注册原生 custom draw，所以仅绘图 host 使用模拟对象；不宣称自动验证了真实 Time Slider 像素或 Shift 鼠标交互。
 - `clip_duplicate_test.py`：使用带 A/B/C、Guide、canonical 和 exporter 的真实 Maya fixture；覆盖 first-fit、独立 ID／名称、transform/shape 非 keyable 通道、稀疏和 auto／weighted fixed keys、空区段、范围外 keys、生成数据隔离、冲突拒绝、跨 Character 共用 Path、注入失败回滚、服务 Undo/Redo、实际 Duplicate 按钮及一次 UI Undo。
 - `clip_duplicate_boundary_fidelity_test.py`：production-like weighted Path 在 source 两侧有邻接 keys，原生 paste 确实重算 first.inWeight／last.outWeight，旧全字段比较失败而 ownership-aware 比较通过；覆盖 stepped Post、single-key span、区间外 keys、Undo/Redo，并逐项注入内部 weight、value、time、count、tangent/lock/breakdown/curve metadata 损坏，确认仍为 hard failure。
+- `clip_duplicate_boundary_preservation_test.py`：用 native paste 真实制造 destination previous managed key 的 incoming Auto 重算，覆盖 weighted/unweighted、outgoing Step + tangent lock、local-extremum 无变化、已有 Fixed 不变化，以及 next managed key outgoing Auto 的对称保护；密集采样确认既有 managed 曲线形状不变，并覆盖 single/batch 一次 Undo/Redo。
 - `clip_duplicate_pose_history_test.py`：30 fps 下核对 source Pre–Start 为 31 poses，Duplicate 与显式 source/destination anchor 的同一 Smart Copy／Smart Paste service 结果一致；目标位于远处，batch 调用顺序为每条 source 紧邻 copy/paste，覆盖 single/batch Undo/Redo 与第二条 paste 后失败的整批回滚。
 - `clip_delete_test.py`：在 A/B/C shared curves 与 holistic Guide/canonical fixture 中覆盖 condition-aware Delete。未 Extract／未 Bake Clip 只调用现有 Clear Clip Keys 与 Path cleanup，instrumentation 保证不进入 Guide、canonical 或 Timeline relocation preflight；weighted、非 Step 邻接 Path 只核对范围外 time/value，不因 outward tangent 重算拒绝。已 Extract／Bake Clip 才清其 Guide segment 与 canonical prepared range。测试同时确认 Visualization／歧义 Action 数据按策略保留、节点层级不删除，以及 single/batch Undo、Redo 和失败 rollback。
 - `clip_table_viewport_test.py`：48 行真实 Qt table 使用 top `record_id` + pixel offset，覆盖普通 refresh、Name sort、真实 Duplicate UI 增行、删除 viewport anchor 后使用下一 surviving row，并同时验证 Authoring selection／primary identity 不变。
@@ -70,8 +71,8 @@ Maya standalone 无可用的原生 workspaceControl 指针，因此 offscreen su
 1. ANIMATION MODE 依次选择 A/B，检查青色范围恰为 Start–End，playback 仍为 Pre–Post；窗口缩放后标记仍对齐。
 2. 在标记内外 Shift-select 另一段，执行 Generate Selection，确认采用用户选区；无用户选区时按钮不能因标记而启用。
 3. 切换 ROOT MOTION MODE、清空 Clip、换场景、关闭重开，确认没有残留标记，用户书签／其他高亮不受影响。
-4. 选有 Path keys 的 Clip 点 Duplicate，检查新位置、时长、Path keys，确认未自动 Generate/Extract/Bake；一次 Undo/Redo 恢复／重建 record 和复制 keys。
-5. 拖高 Clips table 区域，关闭重开工具，并在保持工具打开时重启 Maya；检查内部 splitter 比例在 docked 和 floating 状态都能恢复。再用会触发 Path verification failure 的片段确认弹窗同时显示 channel、英文说明和中文说明。
+4. 选有 Path keys 的 Clip 点 Duplicate，检查新位置、时长、Path keys，确认未自动 Generate/Extract/Bake；若目标边界紧邻已有 managed Path 且 inward Auto/outward Step，确认旧 Clip 曲线不变且只把需要保护的一侧变为 Fixed；一次 Undo/Redo 恢复／重建 record、复制 keys 与原 tangent type/state。
+5. 拖高 Clips table 区域，关闭重开工具，并在保持工具打开时重启 Maya；检查内部 splitter 比例在 docked 和 floating 状态都能恢复。
 6. 在 CLIPS 行选择 Z/X 分别镜像一条可辨认的 Path，检查轨迹与 facing 同步翻转、范围外 Path 不变；各做一次 Undo/Redo。切换轴 dropdown 时确认场景不会立即变化。
 7. 在 30 fps scene Duplicate 一条有明确 Pre–Start pose history 的 Clip，核对新 Clip Pre–Start 为 31 poses，Path 仍复制而 output／Guide／Bake 不复制；多选两条不同 pose 的 Clips 再确认各自 history 不串线，并测试一次 Undo/Redo。
 8. 对同时具备 Generate、Path、Guide、Bake 的 Clip 执行 Delete，确认 source、Path、Guide segment 与 canonical prepared range 被清理，而 Path／Character／canonical hierarchy 仍在；Undo 后 record 与这些动画恢复。再在长表格底部执行 Duplicate、Mirror、Extract、Bake、Delete，确认 viewport 不跳回顶部。

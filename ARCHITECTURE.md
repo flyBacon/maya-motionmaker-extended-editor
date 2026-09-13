@@ -136,11 +136,13 @@ if cmds.workspaceControlState(name, exists=True):
 
 只读取当前连接 Path transform/shape 上直接相连的时间 animCurve，包含已有动画的 non-keyable 通道；沿用既有通道与复杂连接检查。只复制源 Pre–Post 中的实际 keys；目标范围有任何 Path keys，或共用 Path 的 managed 归属重叠时，明确拒绝，不提供 Force。空源区段不制造 keys。
 
-Path 复制使用原生 copyKey/pasteKey 的 API clipboard，不占用普通动画 clipboard。粘贴按请求区间起点对齐；原生 paste 若把复制端点切线变 fixed，只恢复其原始类型，不处理自动插值、guard keys 或重采样。检查复制 key 数据，失败时回滚并核对快照。
+Path 复制使用原生 copyKey/pasteKey 的 API clipboard，不占用普通动画 clipboard。粘贴按请求区间起点对齐；原生 paste 若把复制端点切线变 fixed，只恢复其原始类型，不使用 guard keys、重采样或 rebake。检查复制 key 数据，失败时回滚并核对快照。
 
 weighted animCurve 会按新区间之外的邻接关系重算首个实际 copied key 的 `inWeight` 与末个实际 copied key 的 `outWeight`。这两个 tangent side 朝向 Duplicate 不拥有的区间外侧，不作为 hard invariant；若只有一个 copied key，则两侧 weight 都在 ownership 外。首 key 的 `outWeight`、末 key 的 `inWeight`、所有 interior weights，以及 key count/time/value、切线类型、fixed angles、locks、breakdown、全曲线 weighted/infinity/UUID、原区间外 keys 仍严格验证。此规则只属于 Duplicate verifier，不放宽 Timeline relocation 或通用曲线比较。
 
-若上述严格检查仍失败，UI 保留具体 animCurve/channel 名称，并用中英文提示检查目标区间之前的 Path key。相邻 key 的非 Step tangent 可能改变 Maya 粘贴边界的 tangent/weight；工具只解释处理建议，不自动修改 key，也不放宽 verifier。
+Duplicate 在最终 paste 前会先用一次可撤销的 native paste 探测真实 neighbour topology。只有目标范围外最近的 key 落在同一 Path 的现有 managed reserved range、保护侧属于 `auto/clamped/plateau`，并且探测确认该侧会变化时，才冻结这一侧的当前几何：左侧 previous key 保护 incoming，右侧 next key 保护 outgoing。实现临时解除 tangent lock，将该单侧以当前 angle（weighted curve 还包括 weight）写成 Fixed，再恢复原 lock；另一侧 type/angle/weight 和 `weightLock` 必须保持。若 Maya 无法只冻结这一侧，操作 hard fail。未变化的 Auto、已有 Fixed、unmanaged neighbour 都不修改。
+
+探测 paste 会立刻只删除预检为空的目标区间 keys，并要求曲线完整恢复，之后才 materialize 和执行最终 native paste。最终仍运行原来的严格 key/curve verifier；除上一段已经定义的 copied-endpoint outward weight 外，允许的持久差异只有上述明确的 managed-side Auto→Fixed。旧版“把目标前一个 key 设成 Step”的通用提示已移除，因为 outgoing Step 并不能隔离同一 key 的 incoming Auto。无法安全保护时错误会直接指出 curve、frame 与 incoming/outgoing side。
 
 Path 验证成功后，Duplicate 还会通过 `pose_keys.copy_poses(..., current_time=source.start)` 与 `smart_paste(..., current_time=duplicate.start)` 复用 Clipboard 行的 authoritative Smart Copy／Smart Paste 服务。复制范围恰为 source Pre–Start inclusive，并以 Back anchor 放到 duplicate Pre–Start；30 fps 为 31 poses。MotionMaker 原生 paste 不采用显式 `sf/ef` target，只按 Maya currentTime 对齐，所以共享 paste service 在其命名 Undo chunk 内临时设置 destination Start，并在返回前恢复用户 currentTime。Batch 每轮严格按 source_i copy 后立刻 paste 到 duplicate_i，不跨 iteration 暂存 mutable native clipboard。
 

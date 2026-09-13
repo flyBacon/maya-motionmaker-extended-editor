@@ -1,5 +1,6 @@
 """Duplicate authoring records and range-local Path keys, never generated output."""
 from copy import deepcopy
+from dataclasses import dataclass
 import math
 
 import maya.cmds as cmds
@@ -8,25 +9,184 @@ from . import authoring_batch, clip_manager as cm, pose_keys
 from .timeline_relocation import _curves, curve_snapshot, _equivalent
 
 CHUNK = 'MotionMaker Extended Duplicate Clip'
+_AUTO_DERIVED_TANGENTS = frozenset(('auto', 'clamped', 'plateau'))
+_TANGENT_FIELDS = (
+    'inTangentType', 'outTangentType', 'inAngle', 'outAngle',
+    'inWeight', 'outWeight', 'lock', 'weightLock',
+)
 
-_PATH_COPY_VERIFICATION_GUIDANCE = """\
 
-
-Check the Path key immediately before the destination range.
-A non-stepped tangent there may affect the pasted boundary tangent.
-Setting the preceding key to Step is recommended before duplicating.
-
-请检查目标区间前面的 Path key。
-如果该 key 的切线不是 Step，可能会影响复制片段的边界切线。
-建议先将前一个 key 设置为 Step，再尝试 Duplicate。"""
+@dataclass(frozen=True)
+class _BoundaryTangent:
+    curve: str
+    time: float
+    side: str
+    owners: tuple[str, ...]
+    state: dict
+    weighted: bool
 
 
 def _path_copy_verification_error(curve):
     return cm.ClipManagerError(
-        'Path key copy verification failed: '
-        + curve
-        + _PATH_COPY_VERIFICATION_GUIDANCE
+        'Path key copy verification failed: ' + curve
     )
+
+
+def _boundary_preservation_error(curve, boundary, detail=''):
+    side = 'incoming' if boundary.side == 'in' else 'outgoing'
+    message = (
+        'Duplicate would modify neighbouring managed Path animation, and the '
+        f'automatic boundary tangent could not be safely preserved: {curve} '
+        f'frame {boundary.time:g} ({side}).'
+    )
+    return cm.ClipManagerError(message + (f' {detail}' if detail else ''))
+
+
+def _tangent_state(curve, time):
+    result = {}
+    for field in _TANGENT_FIELDS:
+        values = cmds.keyTangent(
+            curve, query=True, time=(time, time), **{field: True}
+        ) or []
+        if len(values) != 1:
+            raise cm.ClipManagerError(
+                f'Could not resolve Path tangent at {curve} frame {time:g}.'
+            )
+        result[field] = values[0]
+    return result
+
+
+def _close(first, second):
+    if isinstance(first, (int, float)) and isinstance(second, (int, float)):
+        return math.isclose(first, second, abs_tol=1e-7, rel_tol=1e-10)
+    return first == second
+
+
+def _managed_boundary_tangents(curve, snapshot, timing, managed_ranges):
+    keys = tuple(snapshot['keys'])
+    previous = [key for key in keys if key[0] < timing.reserved_start]
+    following = [key for key in keys if key[0] > timing.reserved_end]
+    candidates = []
+    for key, side in (
+        (previous[-1] if previous else None, 'in'),
+        (following[0] if following else None, 'out'),
+    ):
+        if key is None:
+            continue
+        time = float(key[0])
+        owners = tuple(
+            record_id
+            for start, end, record_id in managed_ranges
+            if start - 1e-7 <= time <= end + 1e-7
+        )
+        if not owners:
+            continue
+        state = _tangent_state(curve, time)
+        if state[side + 'TangentType'] not in _AUTO_DERIVED_TANGENTS:
+            continue
+        candidates.append(
+            _BoundaryTangent(
+                curve=curve,
+                time=time,
+                side=side,
+                owners=owners,
+                state=state,
+                weighted=bool(snapshot['weighted'][0]),
+            )
+        )
+    return tuple(candidates)
+
+
+def _boundary_side_changed(boundary):
+    current = _tangent_state(boundary.curve, boundary.time)
+    prefix = boundary.side
+    if current[prefix + 'TangentType'] != boundary.state[prefix + 'TangentType']:
+        return True
+    if not _close(current[prefix + 'Angle'], boundary.state[prefix + 'Angle']):
+        return True
+    return bool(
+        boundary.weighted
+        and not _close(
+            current[prefix + 'Weight'], boundary.state[prefix + 'Weight']
+        )
+    )
+
+
+def _materialize_boundary_tangent(boundary):
+    """Freeze one managed Auto side while preserving its current curve shape."""
+
+    curve, time, side = boundary.curve, boundary.time, boundary.side
+    before = boundary.state
+    opposite = 'out' if side == 'in' else 'in'
+    if before['lock']:
+        cmds.keyTangent(curve, edit=True, time=(time, time), lock=False)
+    kwargs = {
+        side + 'TangentType': 'fixed',
+        side + 'Angle': before[side + 'Angle'],
+    }
+    if boundary.weighted:
+        kwargs[side + 'Weight'] = before[side + 'Weight']
+    cmds.keyTangent(curve, edit=True, time=(time, time), **kwargs)
+    if before['lock']:
+        cmds.keyTangent(curve, edit=True, time=(time, time), lock=True)
+    # Never redundantly write weightLock: Maya does not reliably round-trip
+    # that no-op through Undo on weighted curves.
+    after = _tangent_state(curve, time)
+
+    def materialized_close(first, second):
+        # keyTangent writes handle components through Maya's native float
+        # storage. Keep this tolerance local to the explicit Auto->Fixed write;
+        # the final whole-curve verifier retains its existing strict tolerance.
+        return math.isclose(
+            float(first), float(second), abs_tol=1e-6, rel_tol=1e-7
+        )
+
+    def valid_shape(candidate, expected_lock):
+        valid = (
+            candidate[side + 'TangentType'] == 'fixed'
+            and materialized_close(
+                candidate[side + 'Angle'], before[side + 'Angle']
+            )
+            and (not boundary.weighted or materialized_close(
+                candidate[side + 'Weight'], before[side + 'Weight']
+            ))
+            and candidate['lock'] == expected_lock
+            and candidate['weightLock'] == before['weightLock']
+        )
+        for field in ('TangentType', 'Angle', 'Weight'):
+            if not _close(candidate[opposite + field], before[opposite + field]):
+                valid = False
+        return valid
+
+    if not valid_shape(after, before['lock']):
+        raise _boundary_preservation_error(
+            curve, boundary, 'Single-side Fixed materialization changed other tangent data.'
+        )
+
+
+def _paste_path_keys(curve, keys, old, new, delta):
+    count = cmds.copyKey(
+        curve,
+        time=(old.reserved_start, old.reserved_end),
+        option='keys',
+        clipboard='api',
+    )
+    if not count:
+        raise cm.ClipManagerError('Could not copy Path keys: ' + curve)
+    cmds.pasteKey(
+        curve, time=(new.reserved_start,), option='merge', clipboard='api'
+    )
+    # Native paste may turn the copied endpoints' inward tangents into fixed.
+    # Restore their authored types without materializing derived angles.
+    for key in (keys[0], keys[-1]):
+        time = key[0] + delta
+        cmds.keyTangent(
+            curve,
+            edit=True,
+            time=(time, time),
+            inTangentType=key[3]['inTangentType'],
+            outTangentType=key[3]['outTangentType'],
+        )
 
 
 def _copy_snapshot_equivalent(expected, actual, first_time, last_time):
@@ -70,16 +230,20 @@ def duplicate_clip(manager, record_id, on_created=None, target_range=None, targe
     delta = start-source.start_frame
     path = cm.path_for_generator(resolved.generator)
     curves = set()
+    managed_path_ranges = []
     if path:
         # A shared Path can cross Character boundaries; time allocation alone
         # does not establish exclusive Path ownership.
         for other in manager.records:
-            if other.record_id == source.record_id:
-                continue
             other_path = cm.path_for_generator(manager.resolve(other).generator)
             if not other_path or cm.node_uuid(other_path) != cm.node_uuid(path):
                 continue
             timing = manager.timing(other)
+            managed_path_ranges.append(
+                (timing.reserved_start, timing.reserved_end, other.record_id)
+            )
+            if other.record_id == source.record_id:
+                continue
             for lo, hi in ((old.reserved_start, old.reserved_end),
                            (new.reserved_start, new.reserved_end)):
                 if lo <= timing.reserved_end and hi >= timing.reserved_start:
@@ -126,22 +290,41 @@ def duplicate_clip(manager, record_id, on_created=None, target_range=None, targe
         wrote = True
         record = manager.add(name, resolved.generator, resolved.action_style, start, end)
         for curve, keys in copies.items():
-            count = cmds.copyKey(curve, time=(old.reserved_start, old.reserved_end),
-                                 option='keys', clipboard='api')
-            if not count:
-                raise cm.ClipManagerError('Could not copy Path keys: ' + curve)
-            # copyKey retains the requested interval origin even for sparse keys.
-            cmds.pasteKey(curve, time=(new.reserved_start,), option='merge', clipboard='api')
-            # Native paste may turn the copied endpoints' inward tangents into
-            # fixed. Restore their authored types, without materializing angles
-            # or attempting to preserve Maya's recalculated interpolation.
-            for key in (keys[0], keys[-1]):
-                t = key[0]+delta
-                cmds.keyTangent(curve, edit=True, time=(t,t),
-                                inTangentType=key[3]['inTangentType'],
-                                outTangentType=key[3]['outTangentType'])
+            boundaries = _managed_boundary_tangents(
+                curve, before[curve], new, managed_path_ranges
+            )
+            # First use the native paste itself as the reliable topology probe.
+            # If a managed neighbour's Auto side changes, remove only the keys
+            # just added to the preflighted-empty target, verify exact recovery,
+            # materialize the original side, then perform the final native paste.
+            _paste_path_keys(curve, keys, old, new, delta)
+            changed = tuple(
+                boundary for boundary in boundaries
+                if _boundary_side_changed(boundary)
+            )
+            expected_base = before[curve]
+            if changed:
+                cmds.cutKey(
+                    curve,
+                    time=(new.reserved_start, new.reserved_end),
+                    clear=True,
+                )
+                if not _equivalent(before[curve], curve_snapshot(curve)):
+                    raise _boundary_preservation_error(
+                        curve,
+                        changed[0],
+                        'The native paste probe did not restore cleanly.',
+                    )
+                for boundary in changed:
+                    _materialize_boundary_tangent(boundary)
+                expected_base = curve_snapshot(curve)
+                keys = [
+                    key for key in expected_base['keys']
+                    if old.reserved_start <= key[0] <= old.reserved_end
+                ]
+                _paste_path_keys(curve, keys, old, new, delta)
             # Check actual stored keys only, never subframe interpolation.
-            expected = deepcopy(before[curve])
+            expected = deepcopy(expected_base)
             expected['keys'] += [(k[0]+delta, *k[1:]) for k in keys]
             expected['keys'].sort(key=lambda k: k[0])
             if not _copy_snapshot_equivalent(

@@ -180,14 +180,20 @@ candidate['keys'][0][3]['inAngle'] = 999
 assert not duplicate._copy_snapshot_equivalent(single, candidate, 110, 110)
 print('PASS outward-only exclusion; internal weights, values, times, count and metadata remain strict', flush=True)
 
-# A verification refusal retains the concrete curve/channel and explains the
-# production boundary condition in both languages without changing any keys.
+# A generic verification refusal retains the concrete curve/channel without
+# the disproven advice that an outgoing Step always isolates an Auto incoming
+# tangent. Unsafe managed-boundary preservation has its own precise error.
 message = str(duplicate._path_copy_verification_error('pathLocator_translateX'))
 assert 'Path key copy verification failed: pathLocator_translateX' in message
-assert 'Check the Path key immediately before the destination range.' in message
-assert 'Setting the preceding key to Step is recommended before duplicating.' in message
-assert '请检查目标区间前面的 Path key。' in message
-assert '建议先将前一个 key 设置为 Step，再尝试 Duplicate。' in message
-print('PASS Path verification refusal includes channel and bilingual boundary guidance', flush=True)
+assert 'Setting the preceding key to Step' not in message
+boundary = duplicate._BoundaryTangent(
+    'pathLocator_translateX', 296.0, 'in', ('record-id',), {}, True
+)
+boundary_message = str(
+    duplicate._boundary_preservation_error('pathLocator_translateX', boundary)
+)
+assert 'neighbouring managed Path animation' in boundary_message
+assert 'frame 296 (incoming)' in boundary_message
+print('PASS Path verification and managed-boundary errors are precise', flush=True)
 
 cmds.quit(force=True)
