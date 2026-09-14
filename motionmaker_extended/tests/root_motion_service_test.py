@@ -222,6 +222,57 @@ for source_skin, state in source_skin_state.items():
         cmds.ls(cmds.skinCluster(source_skin, query=True, influence=True) or [], uuid=True)
     ) == state[1]
 
+# An unchanged Ready Bake validates the live canonical range and performs no
+# shadow build, curve rewrite or Maya Undo command. This is the common second
+# pass in production batch workflows and prevents duplicate Undo retention.
+cmds.flushUndo()
+ready_nodes = set(cmds.ls(long=True) or [])
+ready_curves = set(cmds.ls(type="animCurve", long=True) or [])
+original_create_export_root = root_motion._create_export_root
+
+
+def unexpected_ready_shadow(*args, **kwargs):
+    raise AssertionError("A verified Ready Bake rebuilt a shadow hierarchy")
+
+
+root_motion._create_export_root = unexpected_ready_shadow
+try:
+    ready_result = root_motion.bake_root_motion(manager, second)
+finally:
+    root_motion._create_export_root = original_create_export_root
+assert ready_result.validation.passed
+assert ready_result.validation_stages[0][0] == "existing_current"
+assert set(cmds.ls(long=True) or []) == ready_nodes
+assert set(cmds.ls(type="animCurve", long=True) or []) == ready_curves
+assert not cmds.undoInfo(query=True, undoName=True)
+
+# Ready metadata cannot hide live canonical corruption. A changed keyed value
+# fails the no-op validation, takes the normal range-local rebuild path and
+# remains one reversible Maya Undo item.
+canonical_root = ready_result.export_root
+corrupt_time = second.start_frame
+clean_root_x = float(cmds.getAttr(canonical_root + ".translateX", time=corrupt_time))
+cmds.setKeyframe(
+    canonical_root,
+    attribute="translateX",
+    time=corrupt_time,
+    value=clean_root_x + 5.0,
+)
+assert root_motion.preparation_state(manager, second).state == root_motion.PREP_READY
+cmds.flushUndo()
+repaired = root_motion.bake_root_motion(manager, second)
+assert repaired.validation.passed
+assert repaired.validation_stages[-1][0] == "committed_final"
+assert abs(cmds.getAttr(canonical_root + ".translateX", time=corrupt_time) - clean_root_x) < 1.0e-8
+assert cmds.undoInfo(query=True, undoName=True) == "MotionMaker Extended Prepare Root Motion"
+cmds.undo()
+assert abs(
+    cmds.getAttr(canonical_root + ".translateX", time=corrupt_time)
+    - (clean_root_x + 5.0)
+) < 1.0e-8
+cmds.redo()
+assert abs(cmds.getAttr(canonical_root + ".translateX", time=corrupt_time) - clean_root_x) < 1.0e-8
+
 # A failure after shadow baking/validation begins cannot corrupt either already
 # committed range.
 committed_uuid = cmds.ls(second_result.export_root, uuid=True)[0]
@@ -257,6 +308,7 @@ def forced_commit_failure(*args, **kwargs):
 
 
 root_motion._commit_animation_to_existing = forced_commit_failure
+assert root_motion.mark_clip_stale(manager, second)
 try:
     root_motion.prepare_clip(manager, second)
 except root_motion.RootMotionError as exc:

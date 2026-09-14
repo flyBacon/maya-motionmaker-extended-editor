@@ -249,6 +249,11 @@ def canonical_snapshots():
     return snapshots
 
 
+# Force real work here: an unchanged Ready batch is intentionally a validated
+# no-op so repeated production clicks do not retain duplicate canonical curves.
+for selected_record in selected:
+    assert rm.mark_clip_stale(m, selected_record)
+    rm.extract_root_motion(m, selected_record)
 canonical_before = canonical_snapshots()
 prepared_before = cmds.getAttr(root + "." + rm.EXPORT_PREPARED_RANGES_ATTR)
 cmds.flushUndo()

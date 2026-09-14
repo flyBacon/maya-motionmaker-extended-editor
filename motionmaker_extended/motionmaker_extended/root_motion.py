@@ -381,11 +381,11 @@ def prepare_clip(manager: clip_manager.ClipManager, record_or_id) -> PreparedRoo
 def bake_root_motion(manager: clip_manager.ClipManager, record_or_id) -> PreparedRootMotion:
     """Bake one existing Guide into its Character's canonical export skeleton.
 
-    A complete shadow hierarchy receives the previous canonical animation, then
-    the selected record range is replaced and hard-validated.  Once a canonical
-    rig exists, only its animation curves/metadata are committed in place.  Its
-    joint identities stay stable so the independent reference-mesh skinClusters
-    are never rebuilt or disconnected by Clip preparation.
+    A complete shadow hierarchy receives only the selected record range and is
+    hard-validated. Once a canonical rig exists, that range and its metadata are
+    committed in place. Joint identities stay stable so the independent
+    reference-mesh skinClusters are never rebuilt or disconnected by Clip
+    preparation.
     """
 
     record = manager.get(record_or_id) if isinstance(record_or_id, str) else record_or_id
@@ -430,6 +430,74 @@ def bake_root_motion(manager: clip_manager.ClipManager, record_or_id) -> Prepare
     if previous_root:
         previous_root = _migrate_canonical_root_name(previous_root, resolved.character)
     previous_entries = _prepared_entries(previous_root) if previous_root else []
+
+    # A repeated Bake of a still-Ready Clip used to rebuild a complete 57-node
+    # shadow and rewrite the same canonical keys. In a batch, Maya retained all
+    # of that identical curve data for Undo. Metadata alone is not enough to
+    # skip work: first prove that the live canonical hierarchy still matches
+    # the current source pose/root at every keyed frame and that its export-set
+    # membership is intact. A manually edited source/canonical curve therefore
+    # falls through to the ordinary transactional rebuild.
+    if previous_root and preparation_state(manager, record).state == PREP_READY:
+        current_joint_map: dict[str, str] = {}
+        current_metrics = None
+        animation_export_set = ""
+        try:
+            current_joint_map = _canonical_joint_map(previous_root, discovery)
+            _validate_hierarchy_sanity(previous_root, current_joint_map)
+            _validate_complete_skeleton(discovery, current_joint_map, previous_root)
+            if not all(
+                bool(cmds.getAttr(node + ".visibility"))
+                for node in [previous_root, *current_joint_map.values()]
+            ):
+                raise RootMotionError("Canonical export joint visibility is stale.")
+            current_metrics = validate_prepared_hierarchy(
+                previous_root,
+                current_joint_map,
+                visualization,
+                pivot,
+                times,
+                world_rebase_inverse=rebase_inverse,
+                root_samples_override=guide_root_samples,
+            )
+            animation_export_set = character_export.find_export_set(
+                resolved.character, character_export.ANIMATION_SET_ROLE
+            )
+            if not _animation_export_set_is_current(
+                animation_export_set, previous_root, current_joint_map
+            ):
+                animation_export_set = ""
+        except Exception:
+            # A Ready fingerprint with damaged/missing live scene data is not a
+            # no-op. The authoritative Bake below repairs it or reports its
+            # normal hard validation error.
+            current_metrics = None
+        finally:
+            try:
+                cmds.currentTime(previous_time, edit=True)
+                existing = [node for node in previous_selection if cmds.objExists(node)]
+                cmds.select(existing, replace=True) if existing else cmds.select(clear=True)
+            except Exception:
+                pass
+        if current_metrics is not None and current_metrics.passed and animation_export_set:
+            return _prepared_result(
+                record=record,
+                resolved=resolved,
+                visualization=visualization,
+                export_root=_long_name(previous_root),
+                joint_map=current_joint_map,
+                source_joints=source_joints,
+                discovery=discovery,
+                start=start,
+                end=end,
+                pivot=pivot,
+                metrics=current_metrics,
+                warnings=warnings,
+                animation_export_set=animation_export_set,
+                rebase_start_root=rebase_start_root,
+                validation_stages=(("existing_current", current_metrics),),
+                guide_metadata=guide_metadata,
+            )
     source_parents = {
         node: tuple(cmds.listRelatives(node, parent=True, fullPath=True) or [])
         for node in source_joints
@@ -439,21 +507,25 @@ def bake_root_motion(manager: clip_manager.ClipManager, record_or_id) -> Prepare
     validation_stages: list[tuple[str, ValidationMetrics]] = []
     chunk_open = True
     commit_started = False
+    transient_shadow = bool(previous_root)
+    shadow_undo_suspended = False
 
     cmds.undoInfo(openChunk=True, chunkName="MotionMaker Extended Prepare Root Motion")
     try:
+        # Once a stable canonical rig exists, the rebuilt hierarchy is only a
+        # validation workspace. Recording its 57-node, per-frame animation and
+        # later deletion makes Maya retain the complete shadow in Undo for each
+        # Clip. Keep that disposable construction out of Undo; the range-local
+        # canonical commit below remains fully recorded and reversible.
+        if transient_shadow and cmds.undoInfo(
+            query=True, stateWithoutFlush=True
+        ):
+            cmds.undoInfo(stateWithoutFlush=False)
+            shadow_undo_suspended = True
         new_root = _create_export_root(record, resolved, visualization, pivot)
         joint_map = _create_export_skeleton(new_root, source_joints)
         _set_export_reference_pose(new_root, joint_map, pivot)
         ensure_export_joint_visibility(new_root)
-        if previous_root:
-            _transfer_canonical_animation(
-                previous_root,
-                new_root,
-                joint_map,
-                discovery.source_root,
-            )
-        _remove_prepared_record_keys(new_root, joint_map, previous_entries, record.record_id)
         solve_metrics, keyed_metrics = _bake_export_hierarchy(
             new_root,
             joint_map,
@@ -509,6 +581,14 @@ def bake_root_motion(manager: clip_manager.ClipManager, record_or_id) -> Prepare
             ),
             {},
         )
+        clear_ranges = {(start, end)}
+        if previous_entry:
+            try:
+                clear_ranges.add(
+                    (float(previous_entry["start"]), float(previous_entry["end"]))
+                )
+            except (KeyError, TypeError, ValueError):
+                pass
         source_revision = int(guide_metadata.get("source_revision", 0) or 0)
         entries.append(
             {
@@ -543,6 +623,9 @@ def bake_root_motion(manager: clip_manager.ClipManager, record_or_id) -> Prepare
             }
         )
         _set_prepared_entries(new_root, entries)
+        if shadow_undo_suspended:
+            cmds.undoInfo(stateWithoutFlush=True)
+            shadow_undo_suspended = False
 
         # Transactional replacement: the last known-good canonical hierarchy
         # survives every source/bake/validation failure above.
@@ -553,6 +636,9 @@ def bake_root_motion(manager: clip_manager.ClipManager, record_or_id) -> Prepare
                 previous_root,
                 joint_map,
                 discovery,
+                sorted(clear_ranges),
+                start,
+                end,
             )
             _set_export_reference_bind_pose(previous_root, stable_joint_map, pivot)
             committed_metrics = validate_prepared_hierarchy(
@@ -571,7 +657,7 @@ def bake_root_motion(manager: clip_manager.ClipManager, record_or_id) -> Prepare
                     + _validation_failure_message(committed_metrics)
                 )
             metrics = committed_metrics
-            _delete_export_root(new_root)
+            _delete_transient_export_root(new_root)
             new_root = _long_name(previous_root)
             joint_map = stable_joint_map
         else:
@@ -602,8 +688,14 @@ def bake_root_motion(manager: clip_manager.ClipManager, record_or_id) -> Prepare
             resolved.character, canonical_root=new_root
         )
     except Exception:
-        if not commit_started and new_root and cmds.objExists(new_root):
-            _delete_export_root(new_root)
+        if shadow_undo_suspended:
+            cmds.undoInfo(stateWithoutFlush=True)
+            shadow_undo_suspended = False
+        if new_root and cmds.objExists(new_root):
+            if transient_shadow:
+                _delete_transient_export_root(new_root)
+            elif not commit_started:
+                _delete_export_root(new_root)
         # Every exception path rolls back the entire build chunk.  This both
         # preserves an earlier committed rig and prevents a failed pre-commit
         # shadow create/delete sequence from becoming an Undo action that could
@@ -627,6 +719,8 @@ def bake_root_motion(manager: clip_manager.ClipManager, record_or_id) -> Prepare
             pass
         raise
     finally:
+        if shadow_undo_suspended:
+            cmds.undoInfo(stateWithoutFlush=True)
         try:
             cmds.currentTime(previous_time, edit=True)
         except Exception:
@@ -639,13 +733,54 @@ def bake_root_motion(manager: clip_manager.ClipManager, record_or_id) -> Prepare
         if chunk_open:
             cmds.undoInfo(closeChunk=True)
 
-    result = PreparedRootMotion(
+    return _prepared_result(
+        record=record,
+        resolved=resolved,
+        visualization=visualization,
+        export_root=new_root,
+        joint_map=joint_map,
+        source_joints=source_joints,
+        discovery=discovery,
+        start=start,
+        end=end,
+        pivot=pivot,
+        metrics=metrics,
+        warnings=warnings,
+        animation_export_set=animation_export_set,
+        rebase_start_root=rebase_start_root,
+        validation_stages=tuple(validation_stages),
+        guide_metadata=guide_metadata,
+    )
+
+
+def _prepared_result(
+    *,
+    record,
+    resolved,
+    visualization: str,
+    export_root: str,
+    joint_map: dict[str, str],
+    source_joints: list[str],
+    discovery,
+    start: float,
+    end: float,
+    pivot: RootPivot,
+    metrics: ValidationMetrics,
+    warnings: list[str],
+    animation_export_set: str,
+    rebase_start_root: bool,
+    validation_stages: tuple[tuple[str, ValidationMetrics], ...],
+    guide_metadata: dict,
+) -> PreparedRootMotion:
+    """Build the public result for both committed and verified no-op Bakes."""
+
+    return PreparedRootMotion(
         record_id=record.record_id,
         clip_name=record.name,
         character=resolved.character,
         generator=resolved.generator,
         visualization=visualization,
-        export_root=new_root,
+        export_root=export_root,
         joint_map=tuple((source, joint_map[source]) for source in source_joints),
         start_frame=start,
         end_frame=end,
@@ -657,7 +792,7 @@ def bake_root_motion(manager: clip_manager.ClipManager, record_or_id) -> Prepare
         production_joint_count=len(discovery.production_joints),
         generated_joint_count=len(discovery.generated_joints),
         rebase_start_root=rebase_start_root,
-        validation_stages=tuple(validation_stages),
+        validation_stages=validation_stages,
         root_policy=str(guide_metadata.get("root_policy", "ground")),
         jump_candidate_ranges=tuple(
             tuple(value)
@@ -683,7 +818,6 @@ def bake_root_motion(manager: clip_manager.ClipManager, record_or_id) -> Prepare
             for value in guide_metadata.get("jump_vertical_offsets", []) or []
         ),
     )
-    return result
 
 
 def prepare_selected_clip(record_id: str) -> PreparedRootMotion:
@@ -1835,35 +1969,32 @@ def _set_prepared_entries(root: str, entries: list[dict]):
     )
 
 
-def _transfer_canonical_animation(
-    old_root: str,
-    new_root: str,
-    new_joint_map: dict[str, str],
-    source_root: str,
+def _copy_node_key_range(
+    source: str,
+    destination: str,
+    start: float,
+    end: float,
 ):
-    """Copy existing canonical curves to a fully rebuilt shadow hierarchy."""
-
-    _copy_node_keys(old_root, new_root)
-    old_by_key = _export_joint_map_by_relative_key(old_root)
-    for source, destination in new_joint_map.items():
-        key = _source_relative_key(source, source_root)
-        previous = old_by_key.get(key)
-        if previous:
-            _copy_node_keys(previous, destination)
-
-
-def _copy_node_keys(source: str, destination: str):
     for channel in BAKED_CHANNELS:
-        if cmds.keyframe(source, attribute=channel, query=True, keyframeCount=True) or 0:
-            cmds.copyKey(source, attribute=channel)
-            cmds.pasteKey(destination, attribute=channel, option="replaceCompletely")
-
-
-def _replace_node_keys(source: str, destination: str):
-    """Make destination baked channels exactly match source, including no-key state."""
-
-    cmds.cutKey(destination, attribute=list(BAKED_CHANNELS), clear=True)
-    _copy_node_keys(source, destination)
+        count = cmds.copyKey(
+            source,
+            attribute=channel,
+            time=(start, end),
+            option="keys",
+            clipboard="api",
+        )
+        if not count:
+            raise RootMotionError(
+                f"Validated shadow Bake has no {channel} keys in {start:g}-{end:g}: "
+                + source
+            )
+        cmds.pasteKey(
+            destination,
+            attribute=channel,
+            time=(start,),
+            option="merge",
+            clipboard="api",
+        )
 
 
 def _commit_animation_to_existing(
@@ -1871,25 +2002,26 @@ def _commit_animation_to_existing(
     canonical_root: str,
     shadow_joint_map: dict[str, str],
     discovery,
+    clear_ranges: list[tuple[float, float]],
+    start: float,
+    end: float,
 ) -> dict[str, str]:
-    """Commit validated shadow curves without replacing canonical joint nodes."""
+    """Commit only one validated Clip range into stable canonical joint nodes."""
 
-    canonical_by_key = _export_joint_map_by_relative_key(canonical_root)
-    canonical_map = {}
-    for source in discovery.production_joints:
-        key = _source_relative_key(source, discovery.source_root)
-        canonical = canonical_by_key.get(key)
-        if not canonical:
-            raise RootMotionError(
-                f"Canonical rig topology is missing source joint path: {'/'.join(key)}"
-            )
-        canonical_map[source] = canonical
-    if len(canonical_by_key) != len(canonical_map):
-        raise RootMotionError("Canonical rig contains unexpected joint topology.")
+    canonical_map = _canonical_joint_map(canonical_root, discovery)
 
-    _replace_node_keys(shadow_root, canonical_root)
+    targets = [(shadow_root, canonical_root)]
     for source, shadow_joint in shadow_joint_map.items():
-        _replace_node_keys(shadow_joint, canonical_map[source])
+        targets.append((shadow_joint, canonical_map[source]))
+    for shadow, canonical in targets:
+        for clear_start, clear_end in clear_ranges:
+            cmds.cutKey(
+                canonical,
+                attribute=list(BAKED_CHANNELS),
+                time=(clear_start, clear_end),
+                clear=True,
+            )
+        _copy_node_key_range(shadow, canonical, start, end)
     for attr in (
         EXPORT_RECORD_ATTR,
         EXPORT_GENERATOR_UUID_ATTR,
@@ -1910,12 +2042,49 @@ def _commit_animation_to_existing(
     return canonical_map
 
 
+def _canonical_joint_map(canonical_root: str, discovery) -> dict[str, str]:
+    """Resolve production joints to the canonical hierarchy by DAG ancestry."""
+
+    canonical_by_key = _export_joint_map_by_relative_key(canonical_root)
+    canonical_map = {}
+    for source in discovery.production_joints:
+        key = _source_relative_key(source, discovery.source_root)
+        canonical = canonical_by_key.get(key)
+        if not canonical:
+            raise RootMotionError(
+                f"Canonical rig topology is missing source joint path: {'/'.join(key)}"
+            )
+        canonical_map[source] = canonical
+    if len(canonical_by_key) != len(canonical_map):
+        raise RootMotionError("Canonical rig contains unexpected joint topology.")
+    return canonical_map
+
+
+def _animation_export_set_is_current(
+    animation_export_set: str,
+    export_root: str,
+    joint_map: dict[str, str],
+) -> bool:
+    """Return whether the existing set has exactly the canonical animation rig."""
+
+    if not animation_export_set or not cmds.objExists(animation_export_set):
+        return False
+    actual = cmds.ls(
+        cmds.sets(animation_export_set, query=True) or [], uuid=True
+    ) or []
+    expected_nodes = [_long_name(export_root), *joint_map.values()]
+    expected = cmds.ls(expected_nodes, uuid=True) or []
+    return len(actual) == len(expected) and set(actual) == set(expected)
+
+
 def _remove_prepared_record_keys(
     export_root: str,
     joint_map: dict[str, str],
     entries: list[dict],
     record_id: str,
 ):
+    """Remove the authoritative baked range for one prepared Clip."""
+
     for entry in entries:
         if entry.get("record_id") != record_id:
             continue
@@ -1924,7 +2093,12 @@ def _remove_prepared_record_keys(
         except Exception:
             continue
         for node in [export_root, *joint_map.values()]:
-            cmds.cutKey(node, attribute=list(BAKED_CHANNELS), time=(start, end), clear=True)
+            cmds.cutKey(
+                node,
+                attribute=list(BAKED_CHANNELS),
+                time=(start, end),
+                clear=True,
+            )
 
 
 def prepared_root_for_record(
@@ -2467,6 +2641,25 @@ def _delete_export_root(root: str, delete_private_namespace_contents: bool = Fal
                 cmds.namespace(removeNamespace=namespace)
             except Exception:
                 pass
+
+
+def _delete_transient_export_root(root: str):
+    """Delete a validated shadow without retaining it in Maya's Undo queue.
+
+    The shadow has never been committed or exposed as the canonical rig. Its
+    only product is the separately recorded range-local key/metadata commit.
+    This synchronous scope never crosses UI events and preserves the incoming
+    queue and recording state via ``stateWithoutFlush``.
+    """
+
+    recording = bool(cmds.undoInfo(query=True, stateWithoutFlush=True))
+    if recording:
+        cmds.undoInfo(stateWithoutFlush=False)
+    try:
+        _delete_export_root(root)
+    finally:
+        if recording:
+            cmds.undoInfo(stateWithoutFlush=True)
 
 
 def _reference_matrix(joint: str) -> list[float]:

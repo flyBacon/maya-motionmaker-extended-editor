@@ -7,6 +7,8 @@
 - 整理后的历史 private baseline：**50/50** 独立测试脚本通过（保留的 48 项加 2 项安装／生命周期测试）；当时的 **98 个 Python 文件**通过 AST 检查，Markdown 本地链接有效。
 - 2026-09-10 启动恢复修复：完整 mayapy 回归 **51/51 通过**，包含 `workspace_restore_test` 和 `startup_key_filter_test`。
 - **2026-09-11 用户真实 Maya 手工验证：启动崩溃已解决，Maya 可以正常启动。** 这是实际使用反馈，不是模拟 host 测试的结论；不据此宣称下方所有布局／开关组合都已逐项验收。
+- 2026-09-14 使用只读 `Test.ma`、独立 mayapy、`executeScriptNodes=False` 完成 Batch Root Motion 内存 forensic。旧实现 5 Clips 两轮 Bake 的 RSS 为约 `991 → 2579 → 5708 MB`，耗时 `12.67 / 15.62 s`；range-local commit、transient shadow 排除 Undo 和 verified Ready no-op 后为约 `991 → 1223 → 1224 MB`，耗时 `10.47 / 1.73 s`。33 条有效 production Clips 的完整 `Extract → Bake → Extract → Bake` 为 `988 → 1032 → 2548 → 2596 → 2598 MB`，耗时 `2.82 / 70.59 / 3.38 / 11.79 s`；第二轮 animCurve、node、canonical key 与 orphan 数量不变。
+- 上述 Root Motion memory 修复完成后，63 项测试脚本均以直接、隔离的 mayapy 进程运行，结果 **63/63 通过**。其中 Root Motion service 与 authoring batch focused 回归覆盖 Ready no-op、live canonical corruption repair、single/batch Undo/Redo 和中途失败 rollback。
 
 本轮文档中文化未修改运行代码，沿用上述回归结果，不重复计作新一轮测试。
 
@@ -65,6 +67,8 @@ Maya standalone 无可用的原生 workspaceControl 指针，因此 offscreen su
 `ui_lifecycle_test.py` 同时核对全部 semantic button role、集中 stylesheet、统一 disabled selector、primary 明度关系、各色相方向，以及 Simplify/Export 等 neutral 控件无样式覆盖。测试检查 Delete/Clear 前的 expanding spacer，原有测试继续通过按钮 click/controller 路径验证 signal、enable/disable、selection 和 Undo 行为。2026-09-12 局部配色与右对齐调整后 focused UI 测试通过；颜色和 resize 后的最终观感不由 offscreen 测试宣称，仍需真实 Maya dark UI 手工验收。
 
 `authoring_multiselect_test.py` 使用 `561–660 / 3001–3135 / 3751–3845` 的远距离 records 和同 Character 的不同 Generators，覆盖 record_id 驱动的单选、toggle、连续范围、跨 Character 清空、primary、排序/refresh 保持、Export checkbox 独立；同时记录每轮 operation 收到的 Generator/range，检查进度文本，并确认多选时 Clipboard 全部禁用、回到单选后恢复。`authoring_batch_service_test.py` 在真实 Maya curves/metadata 上覆盖预规划双 Duplicate、双 Mirror、双 Clear/Delete、双 Extract/Bake、单一 Undo/Redo，并用第二个 Duplicate 的真实 destination conflict 和第二个 Mirror 的真实 missing-Path failure 验证前一项完整回滚。`generation_range_diagnostic_test.py` 模拟 Generator 报告另一条远距离 Clip 的 generation range；具体 per-frame Visualization keys 完整时只警告，删除其中一帧 key 后仍 hard fail。
+
+`root_motion_service_test.py` 另覆盖重复 Ready Bake：先验证 live canonical 后不得创建 shadow、curve/node 或 Undo；再直接破坏一个 canonical keyed value，确认 Ready metadata 不能掩盖损坏，服务会回到 range-local rebuild，并由一次 Undo/Redo 在损坏值和修复值之间完整切换。`authoring_batch_service_test.py` 会先显式制造 stale Guide，再检查实际双 Clip Bake 仍为一个 batch Undo，并注入第二项失败验证整批 rollback。
 
 最短真实 Maya 验收：
 

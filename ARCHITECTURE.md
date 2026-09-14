@@ -95,6 +95,10 @@ Source/Path 的 key 归属由节点身份和 Clip 时间范围判断，不能追
 
 Duplicate、Mirror Path、Delete、Clear Clip Keys、Extract 与 Bake 支持同 Character 原子批处理。Duplicate 先用只读的临时 records 模型规划全部 first-fit ranges，再开始复制；其它操作先检查全组选项的基本前置条件。`authoring_batch.run_records()` 只保存稳定的可见顺序 `record_id`，每轮重新从 manager 取 record，再调用与单条按钮相同的 service；Generator、Path、Guide、canonical 与时间范围全部由该 service 按当前 record 自行解析。协调层只提供进度显示及一个外层命名 Undo chunk，任一项异常会撤销整个 chunk 并 reload metadata，不做 partial success。多选时整个 Clipboard 行禁用；回到单选后恢复原有动态规则。Generate Clip、Generate Selection、Simplify 与 rebase checkbox 仍只使用 primary/current Clip。
 
+Root Motion Bake 的 canonical joint/curve 身份保持稳定。已有 canonical rig 时，完整 shadow 只负责构建与数值验证，不再复制其它 Clips 的历史 animation；最终提交只清除当前 record 的现／旧 prepared range，再把这一段 keys 合并到原 canonical curves。shadow 的创建、逐帧 keys 和删除处于一个同步、无 UI 事件穿越的 `stateWithoutFlush` scope，不进入 Maya Undo；canonical range、bind metadata 与 prepared entries 的提交仍在原命名 Undo chunk 中，因此 single/batch 的真实修改仍是一次 Undo，失败仍由内外事务完整恢复。这样避免为 batch 中每条 Clip 在 Undo stack 保留一套 57-node shadow 和整条累计 canonical animation。
+
+重复点击 Bake 时，只有 `preparation_state == Ready` 还不够跳过。服务会重新按 production DAG ancestry 解析 canonical joints，并在当前 Clip 每个 keyed frame 对 source/canonical 世界姿势、Guide root、拓扑、visibility 与 Animation Export Set 成员做原有严格验证；全部通过才作为无写入 no-op 返回。source 或 canonical 被手工改坏、Guide/range/fingerprint 变旧、set 或 topology 损坏都会进入普通 shadow rebuild。验证 no-op 不制造 Undo item；有实际 canonical 写入的 Bake 仍保留一个 logical Undo/Redo。
+
 MotionMaker 的 `generation_range` 是 Generator 最近一次生成状态的诊断值，不是 per-Clip ownership ledger，也可能指向另一条较晚生成的 Clip。Root Motion Extract 仍严格要求当前 Clip output 每一帧都有 Visualization tx/ty/tz/ry key 且世界矩阵有限；这些具体 keys 通过后，`generation_range` 不覆盖当前 Clip只产生 warning，不能覆盖或否定具体动画证据。
 
 Stock MotionMaker 与 Extended controls 之间的垂直 splitter 使用 `QSplitter.saveState()` 保存到 `QSettings("MotionMakerExtended", "EditorLayout")` 的 `mainVerticalSplitterState`。构造窗口时在连接拖动信号前恢复，`splitterMoved` 时立即写入；缺失、空白或无法由 Qt 恢复的旧值会退回原有 `[560, 260]` 默认布局。该设置只属于本机 UI，不写场景，也不调用 Maya 命令或进入 Undo。
