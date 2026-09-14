@@ -150,6 +150,7 @@ class ClipManagerWidget(QtWidgets.QWidget):
         self._primary_record_id = ""
         self._selection_anchor_id = ""
         self._pending_primary_record_id = ""
+        self._rebase_aggregate_state = QtCore.Qt.CheckState.Unchecked
         self._scene_callbacks = []
         self._viewport_focus = viewport_focus.ViewportFocusController(self)
         self._workspace_mode = workspace_mode.WorkspaceModeController()
@@ -375,7 +376,7 @@ class ClipManagerWidget(QtWidgets.QWidget):
         self.extract_root_button.clicked.connect(self.extract_root_motion)
         self.bake_root_button.clicked.connect(self.bake_root_motion)
         self.simplify_root_button.clicked.connect(self.simplify_root_range)
-        self.rebase_start_checkbox.toggled.connect(self._rebase_start_toggled)
+        self.rebase_start_checkbox.clicked.connect(self._rebase_start_clicked)
         self.rebuild_reference_action.triggered.connect(self.prepare_reference_mesh)
         self.generate_button.clicked.connect(self.generate_selected)
         self.generate_selection_button.clicked.connect(self.generate_selection)
@@ -715,10 +716,7 @@ class ClipManagerWidget(QtWidgets.QWidget):
             self.guide_status_label.setToolTip(guide_state.detail)
             self._refresh_guide_markers(guide_state.guide, record)
             self._refresh_simplify_button(record, guide_state.guide)
-            self.rebase_start_checkbox.setEnabled(bool(record))
-            self.rebase_start_checkbox.setChecked(
-                self.manager.rebase_start_root(record) if record else False
-            )
+            self._refresh_rebase_start_checkbox()
             self.rebuild_reference_action.setEnabled(bool(self._current_character()))
             self._refresh_pose_keys_ui()
             self._refresh_batch_action_buttons()
@@ -2344,10 +2342,7 @@ class ClipManagerWidget(QtWidgets.QWidget):
         self.rebuild_reference_action.setEnabled(bool(self._current_character()))
         self._refreshing = True
         try:
-            self.rebase_start_checkbox.setEnabled(bool(record_id))
-            self.rebase_start_checkbox.setChecked(
-                self.manager.rebase_start_root(record_id) if record_id else False
-            )
+            self._refresh_rebase_start_checkbox()
         finally:
             self._refreshing = False
         self._refresh_pose_keys_ui()
@@ -2422,19 +2417,45 @@ class ClipManagerWidget(QtWidgets.QWidget):
                 "Authoring batch selection must belong to one Character."
             )
 
+    def _refresh_rebase_start_checkbox(self):
+        """Project the temporary Authoring selection into a native tri-state."""
+
+        record_ids = self.authoring_record_ids()
+        values = [self.manager.rebase_start_root(record_id) for record_id in record_ids]
+        if values and all(values):
+            state = QtCore.Qt.CheckState.Checked
+        elif any(values):
+            state = QtCore.Qt.CheckState.PartiallyChecked
+        else:
+            state = QtCore.Qt.CheckState.Unchecked
+        self._rebase_aggregate_state = state
+        self.rebase_start_checkbox.setTristate(len(record_ids) > 1)
+        self.rebase_start_checkbox.setCheckState(state)
+        self.rebase_start_checkbox.setEnabled(bool(record_ids))
+
     @QtCore.Slot(bool)
-    def _rebase_start_toggled(self, enabled):
+    def _rebase_start_clicked(self, _checked=False):
         if self._refreshing:
             return
-        record_id = self.selected_record_id()
-        if not record_id:
+        record_ids = self.authoring_record_ids()
+        primary_id = self.selected_record_id()
+        if not record_ids or not primary_id:
             return
+        enabled = self._rebase_aggregate_state != QtCore.Qt.CheckState.Checked
         try:
-            self.manager.set_rebase_start_root(record_id, bool(enabled))
+            if len(record_ids) == 1:
+                self.manager.set_rebase_start_root(record_ids[0], enabled)
+            else:
+                authoring_batch.run_records(
+                    self.manager,
+                    "MotionMaker Extended Rebase Root at Clip Start Batch",
+                    record_ids,
+                    lambda record: self.manager.set_rebase_start_root(record, enabled),
+                )
         except Exception as exc:
             self._show_error("Rebase Root at Clip Start", exc)
         self.refresh()
-        self._restore_selection(record_id)
+        self._restore_authoring_selection(record_ids, primary_id)
 
     def _cell_clicked(self, row, column):
         """Restore a stale/blank Character tree, then handle boundary clicks."""

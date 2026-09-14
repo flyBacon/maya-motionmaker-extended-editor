@@ -80,6 +80,97 @@ def select(record_ids, primary):
 
 a, b, c, other = records[1], records[2], records[0], records[3]
 
+# Rebase is a native tri-state projection of temporary Authoring selection.
+select([a.record_id, b.record_id], b.record_id)
+assert widget.rebase_start_checkbox.isTristate()
+assert (
+    widget.rebase_start_checkbox.checkState()
+    == QtCore.Qt.CheckState.Unchecked
+)
+
+widget.manager.set_rebase_start_root(a, True)
+widget.refresh()
+assert (
+    widget.rebase_start_checkbox.checkState()
+    == QtCore.Qt.CheckState.PartiallyChecked
+)
+widget.manager.set_rebase_start_root(b, True)
+widget.refresh()
+assert widget.rebase_start_checkbox.checkState() == QtCore.Qt.CheckState.Checked
+
+# Mixed/unchecked click means all On; checked click means all Off. The batch is
+# one Undo item and a later setter failure restores the earlier record write.
+widget.manager.set_rebase_start_root(b, False)
+widget.refresh()
+cmds.flushUndo()
+widget.rebase_start_checkbox.click()
+assert all(widget.manager.rebase_start_root(record) for record in (a, b))
+assert widget.rebase_start_checkbox.checkState() == QtCore.Qt.CheckState.Checked
+assert cmds.undoInfo(query=True, undoName=True) == (
+    "MotionMaker Extended Rebase Root at Clip Start Batch"
+)
+cmds.undo()
+widget.manager.load()
+widget.refresh()
+assert widget.manager.rebase_start_root(a)
+assert not widget.manager.rebase_start_root(b)
+assert (
+    widget.rebase_start_checkbox.checkState()
+    == QtCore.Qt.CheckState.PartiallyChecked
+)
+cmds.redo()
+widget.manager.load()
+widget.refresh()
+assert all(widget.manager.rebase_start_root(record) for record in (a, b))
+
+cmds.flushUndo()
+widget.rebase_start_checkbox.click()
+assert not any(widget.manager.rebase_start_root(record) for record in (a, b))
+assert (
+    widget.rebase_start_checkbox.checkState()
+    == QtCore.Qt.CheckState.Unchecked
+)
+
+cmds.flushUndo()
+original_set_rebase = widget.manager.set_rebase_start_root
+errors = []
+
+
+def fail_second_rebase(record, enabled):
+    if record.record_id == b.record_id:
+        raise RuntimeError("injected Rebase failure")
+    return original_set_rebase(record, enabled)
+
+
+widget.manager.set_rebase_start_root = fail_second_rebase
+original_show_error = widget._show_error
+widget._show_error = lambda title, error: errors.append((title, str(error)))
+widget.rebase_start_checkbox.click()
+widget.manager.set_rebase_start_root = original_set_rebase
+widget._show_error = original_show_error
+assert errors and "injected Rebase failure" in errors[0][1]
+assert not any(widget.manager.rebase_start_root(record) for record in (a, b))
+assert (
+    widget.rebase_start_checkbox.checkState()
+    == QtCore.Qt.CheckState.Unchecked
+)
+
+# Single selection retains the old two-state setter and Undo behavior.
+select([a.record_id], a.record_id)
+assert not widget.rebase_start_checkbox.isTristate()
+assert (
+    widget.rebase_start_checkbox.checkState()
+    == QtCore.Qt.CheckState.Unchecked
+)
+cmds.flushUndo()
+widget.rebase_start_checkbox.click()
+assert widget.manager.rebase_start_root(a)
+assert widget.rebase_start_checkbox.checkState() == QtCore.Qt.CheckState.Checked
+cmds.undo()
+widget.manager.load()
+widget.refresh()
+assert not widget.manager.rebase_start_root(a)
+
 # Normal single selection and an explicit additive selection use record ids.
 select([a.record_id], a.record_id)
 assert widget.authoring_record_ids() == [a.record_id]
