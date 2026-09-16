@@ -232,7 +232,12 @@ def preflight(manager, layout):
             if segment:
                 _check_range(segment, r)
                 add([guide], rg.GUIDE_CHANNELS, r.start_frame, r.end_frame, 'Root Guide')
-                signatures[r.record_id] = rg.curve_signature(guide, r.start_frame, r.end_frame)
+                signatures[r.record_id] = {
+                    'stable': rg.curve_signature(guide, r.start_frame, r.end_frame),
+                    'legacy': rg.legacy_curve_signature(
+                        guide, r.start_frame, r.end_frame
+                    ),
+                }
         export_roots = rm.find_character_export_roots(x.character, include_legacy=True)
         if len(export_roots) > 1:
             raise RelocationError('Multiple/legacy export rigs for ' + r.name)
@@ -444,10 +449,13 @@ def _commit_metadata(manager, plan):
             if not segment:
                 continue
             changed = True
-            was_unmodified = segment.get('extracted_signature') == plan.signatures[c.record_id]
+            was_unmodified = segment.get('extracted_signature') in set(
+                plan.signatures[c.record_id].values()
+            )
             _shift_metadata(segment, c.start-plan.layout.original[c.record_id].start)
             if was_unmodified:
                 segment['extracted_signature'] = rg.curve_signature(guide, c.start, c.end)
+                segment['signature_schema'] = rg.CURVE_SIGNATURE_SCHEMA
             # A modified segment retains its old mismatch, so it stays Modified.
         if changed:
             rg._set_metadata(guide, payload)
@@ -463,9 +471,10 @@ def _commit_metadata(manager, plan):
             changed = True
             c = plan.layout.clips[key]
             _shift_metadata(entry, c.start-plan.layout.original[key].start)
-            if entry.get('guide_signature') == plan.signatures.get(key):
+            if entry.get('guide_signature') in set(plan.signatures.get(key, {}).values()):
                 guide = next(g for g, p in plan.guides.items() if key in p.get('segments', {}))
                 entry['guide_signature'] = rg.curve_signature(guide, c.start, c.end)
+                entry['guide_signature_schema'] = rg.CURVE_SIGNATURE_SCHEMA
         if changed:
             rm._set_prepared_entries(root, entries)
             legacy_id = cmds.getAttr(root+'.'+rm.EXPORT_RECORD_ATTR)

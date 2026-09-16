@@ -59,6 +59,11 @@ ROOT_TRANSLATION_TOLERANCE = 1.0e-4
 ROOT_ANGLE_TOLERANCE_DEGREES = 1.0e-3
 ROOT_SCALE_TOLERANCE = 1.0e-6
 KEY_TIME_TOLERANCE = 1.0e-4
+# One-time compatibility for schema-1 exact Guide hashes.  These bounds are
+# intentionally much tighter than Bake's production pose tolerances; they only
+# admit the one-ULP Maya curve tails seen in saved scenes.
+LEGACY_GUIDE_TRANSLATION_TOLERANCE = 1.0e-8
+LEGACY_GUIDE_ORIENTATION_TOLERANCE_DEGREES = 1.0e-5
 BAKED_CHANNELS = (
     "translateX", "translateY", "translateZ",
     "rotateX", "rotateY", "rotateZ",
@@ -619,6 +624,7 @@ def bake_root_motion(manager: clip_manager.ClipManager, record_or_id) -> Prepare
                 ],
                 "guide_uuid": clip_manager.node_uuid(guide),
                 "guide_schema": root_guide.GUIDE_SCHEMA_VERSION,
+                "guide_signature_schema": root_guide.CURVE_SIGNATURE_SCHEMA,
                 "guide_signature": guide_signature,
             }
         )
@@ -1456,13 +1462,29 @@ def preparation_state(
         return PreparationState(
             PREP_STALE, "Stale", "Baked Guide schema is outdated.", root
         )
-    if str(entry.get("guide_signature", "")) != guide_signature:
-        return PreparationState(
-            PREP_STALE,
-            "Stale",
-            "Root Motion Guide curves changed after Bake.",
-            root,
+    stored_guide_signature = str(entry.get("guide_signature", ""))
+    if stored_guide_signature != guide_signature:
+        legacy_exact_match = (
+            int(entry.get("guide_signature_schema", 1) or 1) < 2
+            and stored_guide_signature
+            == root_guide.legacy_curve_signature(
+                guide, record.start_frame, record.end_frame
+            )
         )
+        legacy_semantic_match = (
+            not legacy_exact_match
+            and int(entry.get("guide_signature_schema", 1) or 1) < 2
+            and stored_guide_signature
+            == str(guide_metadata.get("extracted_signature", ""))
+            and _legacy_guide_matches_prepared_root(guide, root, record, entry)
+        )
+        if not legacy_exact_match and not legacy_semantic_match:
+            return PreparationState(
+                PREP_STALE,
+                "Stale",
+                "Root Motion Guide curves changed after Bake.",
+                root,
+            )
     if str(entry.get("root_policy", "")) != str(
         guide_metadata.get("root_policy", "ground")
     ):
@@ -1506,6 +1528,72 @@ def preparation_state(
         "Canonical export range matches the current editable Root Motion Guide.",
         root,
     )
+
+
+def _legacy_guide_matches_prepared_root(guide, root, record, entry) -> bool:
+    """Validate old exact hashes against their actual keyed Bake result.
+
+    Schema-1 stored only an irreversible SHA-256 over raw Python floats.  When
+    Maya later changes a double by one ULP there is no old semantic payload to
+    compare.  The canonical root is the persisted result of that Guide, so a
+    strict keyed-frame matrix comparison is the safe compatibility boundary.
+    New metadata uses the stable schema-2 signature and never needs this path.
+    """
+
+    try:
+        start = float(record.start_frame)
+        end = float(record.end_frame)
+        times = sample_times(start, end)
+        for channel in BAKED_CHANNELS:
+            keyed = cmds.keyframe(
+                root,
+                attribute=channel,
+                query=True,
+                time=(start, end),
+                timeChange=True,
+            ) or []
+            keyed = [float(value) for value in keyed]
+            if any(
+                not any(abs(key - time) <= KEY_TIME_TOLERANCE for key in keyed)
+                for time in times
+            ):
+                return False
+        guide_matrices = [_matrix_attr_at_time(guide, time) for time in times]
+        yaws = unwrap_degrees([_yaw_degrees(matrix) for matrix in guide_matrices])
+        samples = [
+            RootSample(
+                time=float(time),
+                translate=_matrix_translation(matrix),
+                yaw_degrees=float(yaw),
+            )
+            for time, matrix, yaw in zip(times, guide_matrices, yaws)
+        ]
+        if bool(entry.get("rebase_start_root", False)):
+            inverse = _root_sample_matrix(samples[0]).inverse()
+            samples = [_transform_root_sample(sample, inverse) for sample in samples]
+        for time, sample in zip(times, samples):
+            expected = list(_root_sample_matrix(sample))
+            actual = _matrix_attr_at_time(root, time)
+            if (
+                _translation_distance(expected, actual)
+                > LEGACY_GUIDE_TRANSLATION_TOLERANCE
+                or _orientation_error_degrees(expected, actual)
+                > LEGACY_GUIDE_ORIENTATION_TOLERANCE_DEGREES
+            ):
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def _matrix_attr_at_time(node: str, time: float) -> list[float]:
+    """Query a world matrix at time without changing Maya's current frame."""
+
+    value = cmds.getAttr(node + ".worldMatrix[0]", time=float(time))
+    if not value:
+        raise RootMotionError(f"Could not evaluate world matrix: {node}")
+    components = value[0] if isinstance(value[0], (list, tuple)) else value
+    return [float(component) for component in components]
 
 
 def mark_clip_stale(

@@ -40,6 +40,13 @@ GUIDE_STATE_CURRENT = "current"
 GUIDE_STATE_STALE = "stale"
 GUIDE_STATE_INVALID = "invalid"
 TIME_TOLERANCE = 1.0e-6
+CURVE_SIGNATURE_SCHEMA = 2
+# Maya can round-trip a double through native curve edits with a one-ULP tail
+# difference (the production repro was 1.7e-21 in a Guide key and 1.8e-13
+# degrees in a derived tangent angle).  Ten decimal places remain far tighter
+# than any Root Motion validation tolerance while making the fingerprint about
+# authored/evaluated animation rather than binary float representation.
+SIGNATURE_DECIMAL_PLACES = 10
 
 
 class RootGuideError(clip_manager.ClipManagerError):
@@ -219,6 +226,7 @@ def create_or_update(
         segment["extracted_signature"] = curve_signature(
             temporary, record.start_frame, record.end_frame
         )
+        segment["signature_schema"] = CURVE_SIGNATURE_SCHEMA
 
         if existing:
             cmds.undoInfo(openChunk=True, chunkName="MotionMaker Extended Extract Root Motion")
@@ -241,6 +249,7 @@ def create_or_update(
                 segment["extracted_signature"] = curve_signature(
                     existing, record.start_frame, record.end_frame
                 )
+                segment["signature_schema"] = CURVE_SIGNATURE_SCHEMA
                 payload = _all_metadata(existing)
                 payload["guide_schema"] = GUIDE_SCHEMA_VERSION
                 payload["character_identity"] = character_identity
@@ -309,7 +318,54 @@ def curve_signature(
     start: float | None = None,
     end: float | None = None,
 ) -> str:
-    """Hash Guide keys/tangents, optionally restricted to one Clip range."""
+    """Hash stable, authored Guide curve semantics for one Clip range.
+
+    Automatic tangent angles and weights can change in their last binary
+    digits after an otherwise lossless native curve operation.  They remain in
+    the fingerprint after numerical normalization, so meaningful in-range
+    curve-shape edits are still detected alongside authored Fixed tangent data.
+    The first incoming and last outgoing tangent sides are excluded from a
+    range-scoped signature because they cannot affect values inside that range.
+    """
+
+    return _curve_signature(guide, start, end, stable=True)
+
+
+def legacy_curve_signature(
+    guide: str,
+    start: float | None = None,
+    end: float | None = None,
+) -> str:
+    """Return the schema-1 exact-float signature used by existing scenes."""
+
+    return _curve_signature(guide, start, end, stable=False)
+
+
+def signature_matches(
+    guide: str,
+    expected: str,
+    start: float | None = None,
+    end: float | None = None,
+) -> bool:
+    """Match current stable signatures and legacy exact scene fingerprints."""
+
+    expected = str(expected or "")
+    if not expected:
+        return False
+    return expected in {
+        curve_signature(guide, start, end),
+        legacy_curve_signature(guide, start, end),
+    }
+
+
+def _curve_signature(
+    guide: str,
+    start: float | None,
+    end: float | None,
+    *,
+    stable: bool,
+) -> str:
+    """Build either the stable schema-2 or historical exact payload."""
 
     guide = require_guide(guide)
     payload = {}
@@ -322,8 +378,8 @@ def curve_signature(
         times = cmds.keyframe(plug, timeChange=True, **query) or []
         values = cmds.keyframe(plug, valueChange=True, **query) or []
         item = {
-            "times": [float(value) for value in times],
-            "values": [float(value) for value in values],
+            "times": [_signature_float(value, stable) for value in times],
+            "values": [_signature_float(value, stable) for value in values],
         }
         if times:
             tangent_query = {"query": True}
@@ -333,9 +389,34 @@ def curve_signature(
             out_types = cmds.keyTangent(plug, outTangentType=True, **tangent_query) or []
             item["in_type"] = list(in_types)
             item["out_type"] = list(out_types)
+            if stable and time_range is not None:
+                # These two tangent sides point outside the Clip-owned range
+                # and cannot change any value sampled by Bake.  Maya may
+                # reconstruct their weighted handles on .ma reopen (observed
+                # Start inWeight 8.0 -> 0.0), so fingerprinting them creates a
+                # false Stale without representing an authored in-range edit.
+                if item["in_type"]:
+                    item["in_type"][0] = "outside-range"
+                if item["out_type"]:
+                    item["out_type"][-1] = "outside-range"
             if any(str(value).lower() == "fixed" for value in (*in_types, *out_types)):
-                item["in_angle"] = cmds.keyTangent(plug, inAngle=True, **tangent_query) or []
-                item["out_angle"] = cmds.keyTangent(plug, outAngle=True, **tangent_query) or []
+                in_angles = cmds.keyTangent(plug, inAngle=True, **tangent_query) or []
+                out_angles = cmds.keyTangent(plug, outAngle=True, **tangent_query) or []
+                if stable:
+                    item["in_angle"] = [
+                        _signature_float(angle, True) for angle in in_angles
+                    ]
+                    item["out_angle"] = [
+                        _signature_float(angle, True) for angle in out_angles
+                    ]
+                    if time_range is not None:
+                        if item["in_angle"]:
+                            item["in_angle"][0] = None
+                        if item["out_angle"]:
+                            item["out_angle"][-1] = None
+                else:
+                    item["in_angle"] = in_angles
+                    item["out_angle"] = out_angles
         curves = cmds.listConnections(plug, source=True, destination=False, type="animCurve") or []
         if len(curves) == 1:
             curve = curves[0]
@@ -345,16 +426,39 @@ def curve_signature(
             if time_range is not None:
                 weighted_query["time"] = time_range
             weighted = cmds.keyTangent(plug, **weighted_query) or []
-            item["weighted"] = weighted
+            item["weighted"] = [bool(value) for value in weighted] if stable else weighted
             if any(bool(value) for value in weighted):
                 weight_query = {"query": True}
                 if time_range is not None:
                     weight_query["time"] = time_range
-                item["in_weight"] = cmds.keyTangent(plug, inWeight=True, **weight_query) or []
-                item["out_weight"] = cmds.keyTangent(plug, outWeight=True, **weight_query) or []
+                in_weights = cmds.keyTangent(plug, inWeight=True, **weight_query) or []
+                out_weights = cmds.keyTangent(plug, outWeight=True, **weight_query) or []
+                if stable:
+                    item["in_weight"] = [
+                        _signature_float(weight, True) for weight in in_weights
+                    ]
+                    item["out_weight"] = [
+                        _signature_float(weight, True) for weight in out_weights
+                    ]
+                    if time_range is not None:
+                        if item["in_weight"]:
+                            item["in_weight"][0] = None
+                        if item["out_weight"]:
+                            item["out_weight"][-1] = None
+                else:
+                    item["in_weight"] = in_weights
+                    item["out_weight"] = out_weights
         payload[channel] = item
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _signature_float(value, stable: bool) -> float:
+    value = float(value)
+    if not stable:
+        return value
+    result = round(value, SIGNATURE_DECIMAL_PLACES)
+    return 0.0 if result == 0.0 else result
 
 
 def is_artist_modified(guide: str, record_or_id=None) -> bool:
@@ -363,14 +467,16 @@ def is_artist_modified(guide: str, record_or_id=None) -> bool:
         extracted = str(segment.get("extracted_signature", ""))
         return bool(
             extracted
-            and curve_signature(guide, segment.get("start"), segment.get("end")) != extracted
+            and not signature_matches(
+                guide, extracted, segment.get("start"), segment.get("end")
+            )
         )
     payload = _all_metadata(require_guide(guide))
     segments = payload.get("segments", {})
     if segments:
         return any(is_artist_modified(guide, record_id) for record_id in segments)
     extracted = str(payload.get("extracted_signature", ""))
-    return bool(extracted and curve_signature(guide) != extracted)
+    return bool(extracted and not signature_matches(guide, extracted))
 
 
 def state(manager: clip_manager.ClipManager, record_or_id) -> RootGuideState:

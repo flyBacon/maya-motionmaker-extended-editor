@@ -9,6 +9,8 @@
 - **2026-09-11 用户真实 Maya 手工验证：启动崩溃已解决，Maya 可以正常启动。** 这是实际使用反馈，不是模拟 host 测试的结论；不据此宣称下方所有布局／开关组合都已逐项验收。
 - 2026-09-14 使用只读 `Test.ma`、独立 mayapy、`executeScriptNodes=False` 完成 Batch Root Motion 内存 forensic。旧实现 5 Clips 两轮 Bake 的 RSS 为约 `991 → 2579 → 5708 MB`，耗时 `12.67 / 15.62 s`；range-local commit、transient shadow 排除 Undo 和 verified Ready no-op 后为约 `991 → 1223 → 1224 MB`，耗时 `10.47 / 1.73 s`。33 条有效 production Clips 的完整 `Extract → Bake → Extract → Bake` 为 `988 → 1032 → 2548 → 2596 → 2598 MB`，耗时 `2.82 / 70.59 / 3.38 / 11.79 s`；第二轮 animCurve、node、canonical key 与 orphan 数量不变。
 - 上述 Root Motion memory 修复完成后，63 项测试脚本均以直接、隔离的 mayapy 进程运行，结果 **63/63 通过**。其中 Root Motion service 与 authoring batch focused 回归覆盖 Ready no-op、live canonical corruption repair、single/batch Undo/Redo 和中途失败 rollback。
+- 2026-09-15 使用只读 `Test.ma` 定位 Prep false Stale：六条 production Clips 的 prepared signature 均等于 extracted signature；Re-extract 前后只有 `1.694e-21` 的 Guide key value 尾差，以及最多 `1.794e-13°` 的 derived tangent angle 尾差，key/time/type 与 canonical UUID/metadata/curve identity 不变。独立`.ma` round-trip进一步捕获到首key朝Clip外侧的`inWeight 8.0 → 0.0`；该side不影响Start–End内Bake sample，semantic signature现明确排除首incoming／末outgoing。`prep_signature_stability_test.py`覆盖versioned signature、Fixed/Auto/weighted/Step/lock持久化、outward-side重建、内部weight/angle真实编辑、ULP尾差、legacy canonical keyed-frame fallback和canonical root corruption。
+- 本轮 64 项测试脚本以宿主直接启动的独立 mayapy 逐项运行，结果 **64/64 通过**；其中 `startup_key_filter_test.py` 使用非交互 `QT_QPA_PLATFORM=offscreen`。`Test.ma` 验证前后 SHA-256 均为 `9aceee1bc1fadada679b725314974b081b7449dd001b2a5b07a40b944d4e82c6`，未保存或修改原场景。
 
 本轮文档中文化未修改运行代码，沿用上述回归结果，不重复计作新一轮测试。
 

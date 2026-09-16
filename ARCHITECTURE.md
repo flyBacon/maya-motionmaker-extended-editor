@@ -101,6 +101,8 @@ Root Motion Bake 的 canonical joint/curve 身份保持稳定。已有 canonical
 
 重复点击 Bake 时，只有 `preparation_state == Ready` 还不够跳过。服务会重新按 production DAG ancestry 解析 canonical joints，并在当前 Clip 每个 keyed frame 对 source/canonical 世界姿势、Guide root、拓扑、visibility 与 Animation Export Set 成员做原有严格验证；全部通过才作为无写入 no-op 返回。source 或 canonical 被手工改坏、Guide/range/fingerprint 变旧、set 或 topology 损坏都会进入普通 shadow rebuild。验证 no-op 不制造 Undo item；有实际 canonical 写入的 Bake 仍保留一个 logical Undo/Redo。
 
+Guide/Prep fingerprint 使用版本化的语义 signature。schema 2 记录 key time/value、Clip范围内有效的 tangent side type/angle/weight、curve weighted/infinity；数值正规化只消除 Maya native/.ma round-trip 的 double 尾差。首 key incoming与末 key outgoing指向Clip范围之外，不影响任何Bake sample，且Maya实测会在`.ma` reopen把这类outward weighted handle从`8.0`重建为`0.0`，因此range-scoped signature明确忽略这两侧。内部Auto派生tangent、Fixed authored tangent、weighted handle与Step仍参与，有意义的范围内曲线形状修改仍会Stale。旧scene的exact-float hash仍直接兼容；若旧hash只因不可逆的ULP尾差失配，Prep会只读核对canonical root在全部keyed frame的矩阵、key coverage与rebase结果，严格通过才保留Ready，且查询不改变currentTime。canonical live数据在Bake Ready fast path中继续执行完整world-pose验证。
+
 MotionMaker 的 `generation_range` 是 Generator 最近一次生成状态的诊断值，不是 per-Clip ownership ledger，也可能指向另一条较晚生成的 Clip。Root Motion Extract 仍严格要求当前 Clip output 每一帧都有 Visualization tx/ty/tz/ry key 且世界矩阵有限；这些具体 keys 通过后，`generation_range` 不覆盖当前 Clip只产生 warning，不能覆盖或否定具体动画证据。
 
 Stock MotionMaker 与 Extended controls 之间的垂直 splitter 使用 `QSplitter.saveState()` 保存到 `QSettings("MotionMakerExtended", "EditorLayout")` 的 `mainVerticalSplitterState`。构造窗口时在连接拖动信号前恢复，`splitterMoved` 时立即写入；缺失、空白或无法由 Qt 恢复的旧值会退回原有 `[560, 260]` 默认布局。该设置只属于本机 UI，不写场景，也不调用 Maya 命令或进入 Undo。
